@@ -27,7 +27,13 @@ body{font:16px system-ui;background:#111b26;color:#e7eef7;max-width:820px;margin
 <div id="tankState">Lade Tankdaten ...</div><div style="height:18px;background:#0f1a26;border-radius:9px;overflow:hidden;margin:12px 0"><div id="tankBar" style="height:100%;background:#50b6ab;width:0%"></div></div>
 <label>Aktueller Bestand (Liter) <input id="tankLiters" type="number" min="0" max="4200" step="1" placeholder="unbekannt"></label><button onclick="setTankLevel()">Bestand speichern</button>
 <p><label>Neue Heizöllieferung (Liter) <input id="tankDelivery" type="number" min="1" max="4200" step="1"></label><button onclick="addTankDelivery()">Lieferung hinzubuchen</button></p>
-<p><small>Lieferung nur buchen, wenn ein Anfangsbestand gespeichert wurde. Die Anzahl der Lieferungen und die letzte Menge werden gespeichert; Lieferungen und Bestandsaenderungen werden im Ereignisprotokoll erfasst.</small></p><h4>Tankinhalt im Zeitverlauf</h4><p><label>Zeitraum <select id="tankRange" onchange="loadTankHistory()"><option value="7">7 Tage</option><option value="30">30 Tage</option><option value="90">90 Tage</option><option value="365" selected>1 Jahr</option><option value="0">Gesamter Verlauf</option></select></label> <a href="/api/tank/history.csv">Tankverlauf als CSV herunterladen</a></p><div id="tankHistoryInfo">Noch keine Verlaufsmesswerte</div><svg id="tankHistorySvg" viewBox="0 0 700 300" style="width:100%;height:auto;background:#142335;border-radius:10px" aria-label="Tankinhalt in Litern"></svg><div id="tankHistoryCursor">Messpunkt auswählen</div></section>
+<p><small>Lieferung nur buchen, wenn ein Anfangsbestand gespeichert wurde. Die Anzahl der Lieferungen und die letzte Menge werden gespeichert; Lieferungen und Bestandsaenderungen werden im Ereignisprotokoll erfasst.</small></p><h4>Tankinhalt im Zeitverlauf</h4><p><label>Zeitraum <select id="tankRange" onchange="loadTankHistory()"><option value="7">7 Tage</option><option value="30">30 Tage</option><option value="90">90 Tage</option><option value="365" selected>1 Jahr</option><option value="0">Gesamter Verlauf</option></select></label> <a href="/api/tank/history.csv">Tankverlauf als CSV herunterladen</a></p><div id="tankHistoryInfo">Noch keine Verlaufsmesswerte</div><svg id="tankHistorySvg" viewBox="0 0 700 300" style="width:100%;height:auto;background:#142335;border-radius:10px" aria-label="Tankinhalt in Litern"></svg><div id="tankHistoryCursor">Messpunkt auswählen</div>
+<h4>Geschätzter Heizölverbrauch im Zeitverlauf</h4>
+<p><label>Auflösung <select id="oilChartMode" onchange="loadOilChart()"><option value="hour">Stunden (l/h)</option><option value="day">Tage (Liter/Tag)</option></select></label> <button onclick="loadOilChart()">Aktualisieren</button></p>
+<p><small>Aus aufgezeichneten Brenneranforderungs-Laufzeiten berechnet, keine Messung des realen Ölflusses. Historie maximal 7 Tage; fehlende Intervalle bleiben leer.</small></p>
+<div id="oilChartInfo">Lade Verbrauchsdaten ...</div>
+<svg id="oilChartSvg" viewBox="0 0 700 290" style="width:100%;height:auto;background:#142335;border-radius:10px;touch-action:pan-y" aria-label="Geschätzter Heizölverbrauch"></svg>
+<div id="oilChartCursor">Cursor: Messpunkt auswählen</div></section>
 <section id="slope" class="tab"><h3>Steilheit ermitteln</h3>
 <p>Gefuehrter Test: HeatControl darf nach ausdruecklichem Start die Kessel-Solltemperatur alle drei Stunden um hoechstens 1 °C veraendern. Die gesamte Abweichung ist auf ±6 °C begrenzt. Die gespeicherte Steilheit wird nicht geaendert.</p>
 <p class="warn">Nur am Niedervolt-Pruefstand erprobt. Keine Freigabe zum Betrieb an einem realen Oelbrenner. Bei Sensorfehlern oder fehlender Freigabe stoppt der Versuch.</p>
@@ -56,7 +62,7 @@ body{font:16px system-ui;background:#111b26;color:#e7eef7;max-width:820px;margin
 <script>
 let init=false,program=null,loadedProgram=false,simRunning=false,simBusy=false;const $=id=>document.getElementById(id);
 function feedback(msg){let x=document.getElementById('feedback');if(x)x.textContent=msg;}
-function tab(id){const enteringStats=id==='stats'&&!$('stats').classList.contains('sel');const enteringSchedule=id==='schedule'&&!$('schedule').classList.contains('sel');if(enteringSchedule&&program){if(currentDay>=0)collectPhases(currentDay);$('day').value=(new Date().getDay()+6)%7;renderPhases();}document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('sel',x.id===id));document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('sel',x.getAttribute('onclick')==="tab('"+id+"')"));if(enteringStats)loadStats();if(id==='tank'&&!$('tank').dataset.historyLoaded){$('tank').dataset.historyLoaded='1';loadTankHistory();}}
+function tab(id){const enteringStats=id==='stats'&&!$('stats').classList.contains('sel');const enteringSchedule=id==='schedule'&&!$('schedule').classList.contains('sel');if(enteringSchedule&&program){if(currentDay>=0)collectPhases(currentDay);$('day').value=(new Date().getDay()+6)%7;renderPhases();}document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('sel',x.id===id));document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('sel',x.getAttribute('onclick')==="tab('"+id+"')"));if(enteringStats)loadStats();if(id==='tank'&&!$('tank').dataset.historyLoaded){$('tank').dataset.historyLoaded='1';loadTankHistory();loadOilChart();}}
 async function loadSensorFilters(){
  try{const j=await(await fetch('/api/sensor-filter')).json();
  $('filterOutside').value=j.outside;$('filterRoom').value=j.room;$('filterBoiler').value=j.boiler;
@@ -229,6 +235,64 @@ async function resetStatistics(){
  catch(e){feedback('Zuruecksetzen fehlgeschlagen: '+e.message)}
 }
 async function loadEvents(){try{const j=await(await fetch('/api/events',{cache:'no-store'})).json();const filter=$('eventFilter').value;const rows=j.events.filter(e=>!filter||e.type===filter).reverse();$('eventInfo').textContent=rows.length+' Ereignisse | Speicher: '+j.storage+' | Schreibfehler: '+j.writeErrors;$('eventRows').replaceChildren();for(const e of rows){const div=document.createElement('div');div.style.cssText='padding:7px;border-bottom:1px solid #456';const stamp=e.t?new Date(e.t*1000).toLocaleString('de-DE'):'Uptime '+e.uptime+' s';div.textContent=stamp+' | '+e.type+' | '+e.detail;$('eventRows').appendChild(div)}}catch(e){$('eventInfo').textContent='Fehler: '+e.message}}
+
+
+// Tank-Verbrauch: Differenzen der kumulierten Brenneranforderungssekunden.
+// Kein Auffuellen fehlender Intervalle und kein Zusammenzaehlen ueber Neustarts.
+let oilChartBusy=false;
+async function loadOilChart(){
+ if(oilChartBusy)return;
+ oilChartBusy=true;
+ try{
+  const [hr,sr]=await Promise.all([fetch('/api/history?hours=168',{cache:'no-store'}),fetch('/api/history/status',{cache:'no-store'})]);
+  if(!hr.ok||!sr.ok)throw Error('HTTP '+(hr.ok?sr.status:hr.status));
+  const history=await hr.json(),status=await sr.json();
+  const rate=Number(status.oilRate),mode=$('oilChartMode').value;
+  const bins=new Map();
+  let prev=null,skipped=0;
+  const ordered=history.filter(p=>p.t>1700000000&&Number.isFinite(Number(p.burnerSec))).sort((a,b)=>a.t-b.t);
+  for(const p of ordered){
+   if(prev){
+    const dt=p.t-prev.t,ds=Number(p.burnerSec)-Number(prev.burnerSec);
+    if(dt>0&&dt<=900&&ds>=0&&ds<=dt+2){
+     // Zeitintervall einem Stunden- bzw. Tagesfenster zuordnen.
+     const d=new Date(p.t*1000);
+     if(mode==='hour')d.setMinutes(0,0,0);
+     else d.setHours(0,0,0,0);
+     const key=d.getTime(),v=bins.get(key)||{t:key,liters:0,seconds:0};
+     v.liters+=ds*rate/3600;v.seconds+=dt;bins.set(key,v);
+    }else skipped++;
+   }
+   prev=p;
+  }
+  const data=[...bins.values()].sort((a,b)=>a.t-b.t);
+  const svg=$('oilChartSvg'),W=700,H=290,L=62,R=18,T=18,B=55;
+  if(!data.length){svg.innerHTML='';$('oilChartInfo').textContent='Keine gültigen Zeitstempel oder Brennerlaufzeiten vorhanden.';$('oilChartCursor').textContent='Keine Messpunkte';return;}
+  const period=mode==='hour'?3600000:86400000;
+  const minT=data[0].t,maxT=data[data.length-1].t;
+  const values=data.map(p=>mode==='hour'?p.liters/(p.seconds/3600):p.liters);
+  const ymax=Math.max(.1,Math.ceil(Math.max(...values)*5)/5);
+  const x=t=>L+(t-minT+period/2)/Math.max(period,maxT-minT+period)*(W-L-R);
+  const y=v=>H-B-v/ymax*(H-T-B);
+  let html='';
+  for(let i=0;i<=4;i++){const v=ymax*i/4;html+=`<line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="#3a4e61"/><text x="${L-8}" y="${y(v)+4}" text-anchor="end" fill="#c5d3e0" font-size="12">${v.toFixed(1)}</text>`;}
+  const width=Math.max(3,Math.min(40,(W-L-R)*period/Math.max(period,maxT-minT+period)*.75));
+  data.forEach((p,i)=>{const v=values[i],px=x(p.t);html+=`<rect x="${px-width/2}" y="${y(v)}" width="${width}" height="${Math.max(0,H-B-y(v))}" rx="2" fill="#50b6ab"/>`;});
+  for(let i=0;i<=4;i++){const t=minT+(maxT-minT)*i/4;html+=`<text x="${x(t)}" y="${H-18}" text-anchor="middle" fill="#c5d3e0" font-size="11">${new Date(t).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})}</text>`;}
+  svg.innerHTML=html;
+  const total=data.reduce((sum,p)=>sum+p.liters,0);
+  $('oilChartInfo').textContent=data.length+' Zeitabschnitte | '+total.toFixed(2)+' L geschätzt | Öldurchsatz '+rate.toFixed(2)+' l/h | '+skipped+' ausgelassene Unterbrechungen';
+  const show=i=>{
+   const p=data[i],v=values[i],px=x(p.t),py=y(v),stamp=new Date(p.t).toLocaleString('de-DE');
+   $('oilChartCursor').textContent=stamp+' | '+v.toFixed(2)+(mode==='hour'?' l/h (mittlere Rate im erfassten Zeitraum)':' Liter/Tag (erfasster Anteil)')+' | '+p.liters.toFixed(2)+' L';
+   const prior=svg.querySelector('#oilChartMarker');if(prior)prior.remove();
+   svg.insertAdjacentHTML('beforeend',`<g id="oilChartMarker" pointer-events="none"><line x1="${px}" y1="${T}" x2="${px}" y2="${H-B}" stroke="#ffb454" stroke-dasharray="4 4"/><circle cx="${px}" cy="${py}" r="5" fill="#ffb454" stroke="#fff"/></g>`);
+  };
+  show(data.length-1);
+  svg.onpointermove=e=>{const rect=svg.getBoundingClientRect(),px=(e.clientX-rect.left)*W/rect.width;let best=0;for(let i=1;i<data.length;i++)if(Math.abs(x(data[i].t)-px)<Math.abs(x(data[best].t)-px))best=i;show(best);};
+ }catch(e){$('oilChartInfo').textContent='Verbrauchsgrafik nicht verfügbar: '+e.message;}
+ finally{oilChartBusy=false;}
+}
 
 let tankHistoryBusy=false;
 async function loadTankHistory(){
