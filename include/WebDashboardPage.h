@@ -265,7 +265,16 @@ async function loadOilChart(){
    }
    prev=p;
   }
+  const dailyLow=new Map();
+  for(const p of history){
+   const temp=Number(p.a);
+   if(!(p.t>1700000000)||p.a==null||!Number.isFinite(temp)||temp< -40||temp>60)continue;
+   const d=new Date(p.t*1000);d.setHours(0,0,0,0);
+   const day=d.getTime(),old=dailyLow.get(day);
+   if(old===undefined||temp<old)dailyLow.set(day,temp);
+  }
   const data=[...bins.values()].sort((a,b)=>a.t-b.t);
+  const lowFor=t=>{const d=new Date(t);d.setHours(0,0,0,0);return dailyLow.get(d.getTime());};
   const svg=$('oilChartSvg'),W=700,H=290,L=62,R=18,T=18,B=55;
   if(!data.length){svg.innerHTML='';$('oilChartInfo').textContent='Keine gültigen Zeitstempel oder Brennerlaufzeiten vorhanden.';$('oilChartCursor').textContent='Keine Messpunkte';return;}
   const period=mode==='hour'?3600000:86400000;
@@ -274,17 +283,27 @@ async function loadOilChart(){
   const ymax=Math.max(.1,Math.ceil(Math.max(...values)*5)/5);
   const x=t=>L+(t-minT+period/2)/Math.max(period,maxT-minT+period)*(W-L-R);
   const y=v=>H-B-v/ymax*(H-T-B);
+  const lows=data.map(p=>lowFor(p.t)).filter(v=>v!==undefined);
+  const tmin=lows.length?Math.floor(Math.min(...lows)-1):0;
+  const tmax=lows.length?Math.ceil(Math.max(...lows)+1):1;
+  const yTemp=v=>H-B-(v-tmin)/Math.max(1,tmax-tmin)*(H-T-B);
   let html='';
   for(let i=0;i<=4;i++){const v=ymax*i/4;html+=`<line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="#3a4e61"/><text x="${L-8}" y="${y(v)+4}" text-anchor="end" fill="#c5d3e0" font-size="12">${v.toFixed(1)}</text>`;}
   const width=Math.max(3,Math.min(40,(W-L-R)*period/Math.max(period,maxT-minT+period)*.75));
   data.forEach((p,i)=>{const v=values[i],px=x(p.t);html+=`<rect x="${px-width/2}" y="${y(v)}" width="${width}" height="${Math.max(0,H-B-y(v))}" rx="2" fill="#50b6ab"/>`;});
+  if(lows.length){
+   for(let i=0;i<=4;i++){const v=tmin+(tmax-tmin)*i/4;html+=`<text x="${W-R+3}" y="${yTemp(v)+4}" text-anchor="start" fill="#70c6ff" font-size="11">${v.toFixed(1)}°</text>`;}
+   let path='',active=false;
+   data.forEach(p=>{const v=lowFor(p.t);if(v===undefined){active=false;return;}path+=(active?'L':'M')+x(p.t).toFixed(1)+' '+yTemp(v).toFixed(1)+' ';active=true;});
+   html+=`<path d="${path}" fill="none" stroke="#70c6ff" stroke-width="2.5" stroke-linejoin="round"/>`;
+  }
   for(let i=0;i<=4;i++){const t=minT+(maxT-minT)*i/4;html+=`<text x="${x(t)}" y="${H-18}" text-anchor="middle" fill="#c5d3e0" font-size="11">${new Date(t).toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})}</text>`;}
   svg.innerHTML=html;
   const total=data.reduce((sum,p)=>sum+p.liters,0);
-  $('oilChartInfo').textContent=data.length+' Zeitabschnitte | '+total.toFixed(2)+' L geschätzt | Öldurchsatz '+rate.toFixed(2)+' l/h | '+skipped+' ausgelassene Unterbrechungen';
+  $('oilChartInfo').textContent='Grüne Balken: Ölverbrauch · Blaue Linie: Tagestiefsttemperatur (°C, rechte Achse) | '+data.length+' Zeitabschnitte | '+total.toFixed(2)+' L geschätzt | Öldurchsatz '+rate.toFixed(2)+' l/h | '+skipped+' ausgelassene Unterbrechungen';
   const show=i=>{
    const p=data[i],v=values[i],px=x(p.t),py=y(v),stamp=new Date(p.t).toLocaleString('de-DE');
-   $('oilChartCursor').textContent=stamp+' | '+v.toFixed(2)+(mode==='hour'?' l/h (mittlere Rate im erfassten Zeitraum)':' Liter/Tag (erfasster Anteil)')+' | '+p.liters.toFixed(2)+' L';
+   const low=lowFor(p.t);$('oilChartCursor').textContent=stamp+' | Tagestiefsttemperatur '+(low===undefined?'keine Daten':low.toFixed(1)+' °C')+' | '+v.toFixed(2)+(mode==='hour'?' l/h (mittlere Rate im erfassten Zeitraum)':' Liter/Tag (erfasster Anteil)')+' | '+p.liters.toFixed(2)+' L';
    const prior=svg.querySelector('#oilChartMarker');if(prior)prior.remove();
    svg.insertAdjacentHTML('beforeend',`<g id="oilChartMarker" pointer-events="none"><line x1="${px}" y1="${T}" x2="${px}" y2="${H-B}" stroke="#ffb454" stroke-dasharray="4 4"/><circle cx="${px}" cy="${py}" r="5" fill="#ffb454" stroke="#fff"/></g>`);
   };
