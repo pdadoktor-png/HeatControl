@@ -335,7 +335,7 @@ static void historySendJson(){
     String item=String(first?"":",")+"{\"t\":"+String(h.epoch)+",\"u\":"+String(h.uptime)+
       ",\"a\":"+String(h.outside10/10.f,1)+",\"r\":"+String(h.room10/10.f,1)+
       ",\"b\":"+String(h.boiler10/10.f,1)+",\"burner\":"+String((h.flags&1)?1:0)+
-      ",\"pump\":"+String((h.flags&2)?1:0)+"}";
+      ",\"pump\":"+String((h.flags&2)?1:0)+",\"burnerSec\":"+String(h.burnerSec)+"}";
     if(chunk.length()+item.length()>1800 && chunk.length()){
       server.sendContent(chunk);
       chunk="";
