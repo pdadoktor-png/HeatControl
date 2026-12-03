@@ -331,7 +331,7 @@ static void annualCollect(uint32_t now){
   if(h.t!=hour){flush();h=AnnualHour{};h.t=hour;}
   int16_t v[3]={p.outside10,p.room10,p.boiler10};
   for(int k=0;k<3;k++){
-   if(v[k]<-400||v[k]>1100)continue;
+   if(v[k]<(k==0?-400:0)||v[k]>(k==0?600:k==1?450:1100))continue;
    if(!h.n[k])h.lo[k]=h.hi[k]=v[k];
    else {h.lo[k]=min(h.lo[k],v[k]);h.hi[k]=max(h.hi[k],v[k]);}
    h.sum[k]+=v[k];h.n[k]++;
@@ -2111,6 +2111,22 @@ server.on("/api/events.csv",HTTP_GET,[]{eventSendCsv();});
      if(LittleFS.exists(HISTORY_FILE) && !LittleFS.remove(HISTORY_FILE)){server.send(500,"text/plain","Statistikdatei konnte nicht geloescht werden");return;}
      if(LittleFS.exists("/history.tmp") && !LittleFS.remove("/history.tmp")){server.send(500,"text/plain","Statistik-Zwischendatei konnte nicht geloescht werden");return;}
    }
+   if(historyFS){
+     File root=LittleFS.open("/");
+     if(root){
+       File f=root.openNextFile();
+       while(f){
+         String name=f.name();if(!name.startsWith("/"))name="/"+name;
+         f.close();
+         if(name.startsWith("/annual-")&&name.endsWith(".bin")&&!LittleFS.remove(name.c_str())){
+           root.close();server.send(500,"text/plain","Jahresstatistik konnte nicht geloescht werden");return;
+         }
+         f=root.openNextFile();
+       }
+       root.close();
+     }
+   }
+   annualLast=0;annualErrors=0;annualScanned=false;
    historyHead=0;historyCount=0;historyWrites=0;historyWriteErrors=0;
    burnerStarts=0;burnerSeconds=0;pumpSeconds=0;simulationSeconds=0;
    prefs.putUInt("burnStarts",0);prefs.putUInt("burnSecs",0);
