@@ -32,7 +32,7 @@ body{font:16px system-ui;background:#111b26;color:#e7eef7;max-width:820px;margin
 <p><label>Auflösung <select id="oilChartMode" onchange="loadOilChart()"><option value="hour">Stunden (l/h)</option><option value="day">Tage (Liter/Tag)</option></select></label> <button onclick="loadOilChart()">Aktualisieren</button></p>
 <p><small>Aus aufgezeichneten Brenneranforderungs-Laufzeiten berechnet, keine Messung des realen Ölflusses. Historie maximal 7 Tage; fehlende Intervalle bleiben leer.</small></p>
 <div id="oilChartInfo">Lade Verbrauchsdaten ...</div>
-<svg id="oilChartSvg" viewBox="0 0 700 290" style="width:100%;height:auto;background:#142335;border-radius:10px;touch-action:pan-y" aria-label="Geschätzter Heizölverbrauch"></svg>
+<p><label>Jahresansicht <select id="oilRange" onchange="loadOilChart()"><option value="0">5-Minuten- / bisherige Ansicht</option><option value="720">30 Tage</option><option value="2160">90 Tage</option><option value="8760">365 Tage</option></select></label> <button onclick="annualZoom('oil',0.5)">Zoom +</button> <button onclick="annualZoom('oil',2)">Zoom −</button> <button onclick="annualZoom('oil',0)">Zurücksetzen</button></p><p><label>Position <input id="oilPan" type="range" min="0" max="1000" value="1000" oninput="annualPan('oil')"></label></p><svg id="oilChartSvg" viewBox="0 0 700 290" style="width:100%;height:auto;background:#142335;border-radius:10px;touch-action:pan-y" aria-label="Geschätzter Heizölverbrauch"></svg>
 <div id="oilChartCursor">Cursor: Messpunkt auswählen</div></section>
 <section id="slope" class="tab"><h3>Steilheit ermitteln</h3>
 <p>Gefuehrter Test: HeatControl darf nach ausdruecklichem Start die Kessel-Solltemperatur alle drei Stunden um hoechstens 1 °C veraendern. Die gesamte Abweichung ist auf ±6 °C begrenzt. Die gespeicherte Steilheit wird nicht geaendert.</p>
@@ -50,7 +50,7 @@ body{font:16px system-ui;background:#111b26;color:#e7eef7;max-width:820px;margin
 <div id="statsSummary">Lade Statistik ...</div>
 <label>Zeitraum <select id="statsHours" onchange="loadStats()"><option value="168" selected>7 Tage</option><option value="24">24 Stunden</option></select></label>
 <div id="statsCursorReadout" style="padding:8px;margin:8px 0;background:#1b3044;border-radius:8px">Cursor: Außen – · Raum – · Kessel –</div>
-<svg id="statsSvg" viewBox="0 0 700 310" style="width:100%;height:auto;background:#142335;border-radius:10px" aria-label="Temperaturverlauf"></svg>
+<p><label>Jahresansicht <select id="tempRange" onchange="loadStats()"><option value="0">5-Minuten- / bisherige Ansicht</option><option value="720">30 Tage</option><option value="2160">90 Tage</option><option value="8760">365 Tage</option></select></label> <button onclick="annualZoom('temp',0.5)">Zoom +</button> <button onclick="annualZoom('temp',2)">Zoom −</button> <button onclick="annualZoom('temp',0)">Zurücksetzen</button></p><p><label>Position <input id="tempPan" type="range" min="0" max="1000" value="1000" oninput="annualPan('temp')"></label></p><svg id="statsSvg" viewBox="0 0 700 310" style="width:100%;height:auto;background:#142335;border-radius:10px" aria-label="Temperaturverlauf"></svg>
 <div id="statsLegend" style="font-size:13px;color:#b6c4d3">Außen · Raum · Kessel</div>
 <p><label>Angenommener Öldurchsatz (Liter/Stunde) <input id="oilRateInput" type="number" min="0.1" max="20" step="0.1"></label><button onclick="saveOilRate()">Öldurchsatz speichern</button></p>
 <p><a href="/api/history.csv" style="color:#82d8ff">Messwerte als CSV herunterladen</a> <button onclick="resetStatistics()">Statistik zurücksetzen</button></p>
@@ -185,6 +185,89 @@ function formatDuration(totalSeconds){
  return days+' Tage '+String(hours).padStart(2,'0')+' Stunden '+
    String(minutes).padStart(2,'0')+' Minuten '+String(seconds).padStart(2,'0')+' Sekunden';
 }
+
+const annualViews={};
+async function annualLoad(id,rate){
+ const hours=Number($(id+'Range').value);
+ const response=await fetch('/api/history/annual?hours='+hours,{cache:'no-store'});
+ if(!response.ok)throw Error('HTTP '+response.status);
+ const rows=await response.json();
+ const old=annualViews[id];
+ annualViews[id]={rows,rate,hours,factor:old&&old.hours===hours?old.factor:1};
+ if(!old||old.hours!==hours)$(id+'Pan').value=1000;
+ annualDraw(id);
+}
+function annualZoom(id,factor){
+ const v=annualViews[id];if(!v||!Number($(id+'Range').value))return;
+ v.factor=factor?Math.max(1/v.hours,Math.min(1,v.factor*factor)):1;
+ if(!factor)$(id+'Pan').value=1000;
+ annualDraw(id);
+}
+function annualPan(id){if(annualViews[id]&&Number($(id+'Range').value))annualDraw(id);}
+function annualDraw(id){
+ const v=annualViews[id],oil=id==='oil',svg=$(oil?'oilChartSvg':'statsSvg');
+ const info=$(oil?'oilChartInfo':'statsLegend'),cursor=$(oil?'oilChartCursor':'statsCursorReadout');
+ const W=700,H=oil?290:310,L=55,R=52,T=22,B=42;
+ const end=Math.floor(Date.now()/3600000)*3600,span=v.hours*3600,window=span*v.factor;
+ const start=end-span+(span-window)*Number($(id+'Pan').value)/1000,stop=start+window;
+ const daily=window>60*86400||(oil&&$('oilChartMode').value==='day');
+ const dailyLow=new Map();
+ const dayKey=t=>{const d=new Date(t*1000);d.setHours(0,0,0,0);return d.getTime()/1000;};
+ for(const p of v.rows){if(p.alo!=null){const k=dayKey(p.t);dailyLow.set(k,Math.min(dailyLow.get(k)??Infinity,p.alo));}}
+ const bins=new Map();
+ for(const p of v.rows){
+  if(p.t<start||p.t>stop)continue;
+  const k=daily?dayKey(p.t):p.t;
+  let b=bins.get(k);if(!b){b={t:k,burn:0,covered:0};bins.set(k,b);}
+  b.burn+=p.burn;b.covered+=p.covered;
+  for(const key of ['a','r','b']){
+   if(p[key]==null)continue;
+   b[key+'sum']=(b[key+'sum']||0)+p[key];b[key+'n']=(b[key+'n']||0)+1;
+   b[key]=b[key+'sum']/b[key+'n'];
+   b[key+'lo']=Math.min(b[key+'lo']??Infinity,p[key+'lo']);
+   b[key+'hi']=Math.max(b[key+'hi']??-Infinity,p[key+'hi']);
+  }
+  b.low=dailyLow.get(dayKey(p.t));
+ }
+ const data=[...bins.values()];
+ const x=t=>L+(t-start)/Math.max(1,window)*(W-L-R);
+ const temps=data.flatMap(p=>oil?[p.low]:['a','r','b'].flatMap(k=>[p[k+'lo'],p[k+'hi']])).filter(Number.isFinite);
+ const lo=temps.length?Math.floor(Math.min(...temps)/5)*5-5:0,hi=temps.length?Math.ceil(Math.max(...temps)/5)*5+5:10;
+ const maxOil=Math.max(.2,...data.map(p=>p.burn*v.rate/3600));
+ const y=t=>H-B-(t-lo)/(hi-lo)*(H-T-B),yo=t=>H-B-t/maxOil*(H-T-B);
+ let h='';
+ for(let i=0;i<=4;i++){const t=lo+(hi-lo)*i/4,py=y(t);h+=`<line x1="${L}" x2="${W-R}" y1="${py}" y2="${py}" stroke="#3a4e61"/><text x="${oil?W-R+5:L-5}" y="${py+4}" text-anchor="${oil?'start':'end'}" fill="#70c6ff" font-size="11">${t.toFixed(1)}°</text>`;if(oil)h+=`<text x="${L-5}" y="${py+4}" text-anchor="end" fill="#50b6ab" font-size="11">${(maxOil*i/4).toFixed(1)} L</text>`;}
+ for(let i=0;i<=4;i++){const t=start+window*i/4;h+=`<text x="${x(t)}" y="${H-10}" text-anchor="middle" fill="#c5d3e0" font-size="11">${new Date(t*1000).toLocaleString('de-DE',window<172800?{day:'2-digit',month:'2-digit',hour:'2-digit'}:{day:'2-digit',month:'2-digit'})}</text>`;}
+ if(oil){
+  const bw=Math.max(1,Math.min(40,(W-L-R)*(daily?86400:3600)/window*.7));
+  for(const p of data){if(!p.covered)continue;const py=yo(p.burn*v.rate/3600);h+=`<rect x="${x(p.t)-bw/2}" y="${py}" width="${bw}" height="${H-B-py}" fill="#50b6ab"/>`;}
+ }
+ for(const [key,color] of oil?[['low','#70c6ff']]:[['a','#56c8ff'],['r','#69df94'],['b','#ffb454']]){
+  let path='',prev=null;
+  for(const p of data){
+   if(!Number.isFinite(p[key])){prev=null;continue;}
+   const px=x(p.t);
+   if(!oil)h+=`<line x1="${px}" x2="${px}" y1="${y(p[key+'lo'])}" y2="${y(p[key+'hi'])}" stroke="${color}" opacity=".35"/>`;
+   path+=(prev!==null&&p.t-prev<=(daily?90000:3600)?'L':'M')+px+' '+y(p[key])+' ';prev=p.t;
+   if(data.length===1)h+=`<circle cx="${px}" cy="${y(p[key])}" r="3" fill="${color}"/>`;
+  }
+  h+=`<path d="${path}" fill="none" stroke="${color}" stroke-width="1.8"/>`;
+ }
+ svg.innerHTML=h+'<g id="'+id+'AnnualCursor" pointer-events="none"></g>';
+ info.textContent=(daily?'Tageswerte':'Stundenwerte')+' | '+data.length+' Zeitabschnitte | '+(oil?'Öl (geschätzt) / Tagestiefsttemperatur':'Außen / Raum / Kessel: Mittelwert und Min–Max')+' | nur abgeschlossene Stunden';
+ cursor.textContent=data.length?'Cursor über die Grafik bewegen':'Noch keine Daten in diesem Zeitraum';
+ svg.onpointerleave=null;
+ svg.onpointermove=e=>{
+  if(!data.length)return;
+  const rect=svg.getBoundingClientRect(),px=(e.clientX-rect.left)*W/rect.width;
+  let p=data[0];for(const q of data)if(Math.abs(x(q.t)-px)<Math.abs(x(p.t)-px))p=q;
+  const fmt=n=>Number.isFinite(n)?n.toFixed(1)+' °C':'–';
+  cursor.textContent=new Date(p.t*1000).toLocaleString('de-DE')+' | '+(oil?(p.covered?(p.burn*v.rate/3600).toFixed(2)+' L':'Öl –')+' | Tiefst '+fmt(p.low):['a','r','b'].map((k,i)=>['Außen','Raum','Kessel'][i]+' '+fmt(p[k])+' ('+fmt(p[k+'lo'])+' bis '+fmt(p[k+'hi'])+')').join(' | '));
+  $(id+'AnnualCursor').innerHTML=`<line x1="${x(p.t)}" x2="${x(p.t)}" y1="${T}" y2="${H-B}" stroke="white" stroke-dasharray="4 3"/>`;
+ };
+ svg.onwheel=e=>{e.preventDefault();annualZoom(id,e.deltaY<0?.75:1.333333);};
+}
+
 let statsLoading=false;
 async function loadStats(){
  if(statsLoading)return;
@@ -193,6 +276,8 @@ async function loadStats(){
   const j=await(await fetch('/api/history/status',{cache:'no-store'})).json();
   $('statsSummary').textContent=`Speicher: ${j.storage} | Punkte: ${j.samples} | Brennerstarts (Anforderung): ${j.burnerStarts} | Brennerlaufzeit: ${formatDuration(j.burnerSeconds)} | Pumpenlaufzeit: ${(j.pumpSeconds/3600).toFixed(2)} h | Öl rechnerisch: ${j.estimatedLiters.toFixed(2)} L | Schreibfehler: ${j.writeErrors}`;
   if(document.activeElement!==$('oilRateInput'))$('oilRateInput').value=j.oilRate;
+  if(Number($('tempRange').value)){await annualLoad('temp',j.oilRate);return;}
+  $('statsSvg').onwheel=null;
   const data=await(await fetch('/api/history?hours='+$('statsHours').value,{cache:'no-store'})).json();
   statsCursorData=data;
   const svg=$('statsSvg'), W=700,H=310,L=45,R=16,T=20,B=40;
@@ -248,6 +333,8 @@ async function loadOilChart(){
   if(!hr.ok||!sr.ok)throw Error('HTTP '+(hr.ok?sr.status:hr.status));
   const history=await hr.json(),status=await sr.json();
   const rate=Number(status.oilRate),mode=$('oilChartMode').value;
+  if(Number($('oilRange').value)){await annualLoad('oil',rate);return;}
+  $('oilChartSvg').onwheel=null;
   const bins=new Map();
   let prev=null,skipped=0;
   const ordered=history.filter(p=>p.t>1700000000&&Number.isFinite(Number(p.burnerSec))).sort((a,b)=>a.t-b.t);
