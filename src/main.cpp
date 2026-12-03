@@ -277,12 +277,111 @@ f.close();
   }
 Serial.printf("STATISTIK: %u Datensaetze geladen\n",(unsigned)historyCount);
 }
+
+ // Separate hourly archive; existing five-minute history remains unchanged.
+struct AnnualHour {
+ uint32_t t;
+ int16_t lo[3],hi[3];
+ int32_t sum[3];
+ uint16_t n[3],burn,covered;
+};
+static uint32_t annualLast=0;
+static uint32_t annualErrors=0;
+static bool annualScanned=false;
+static const uint32_t ANNUAL_BLOCK=30UL*86400UL;
+static String annualPath(uint32_t block){return String("/annual-")+String(block)+".bin";}
+static void annualScan(uint32_t now){
+ if(annualScanned)return;
+ annualScanned=true;
+ File root=LittleFS.open("/");
+ if(!root)return;
+ File f=root.openNextFile();
+ while(f){
+  String name=f.name();if(!name.startsWith("/"))name="/"+name;
+  if(name.startsWith("/annual-")&&name.endsWith(".bin")){
+   uint32_t block=name.substring(8).toInt();
+   if(block+13<now/ANNUAL_BLOCK){f.close();LittleFS.remove(name.c_str());}
+   else if(f.size()>=sizeof(AnnualHour)){
+    AnnualHour h;size_t pos=(f.size()/sizeof(h)-1)*sizeof(h);
+    if(f.seek(pos)&&f.read((uint8_t*)&h,sizeof(h))==sizeof(h))annualLast=max(annualLast,h.t);
+   }
+  }
+  f.close();f=root.openNextFile();
+ }
+ root.close();
+}
+static void annualCollect(uint32_t now){
+ if(!historyFS||now<1700000000)return;
+ annualScan(now);
+ uint32_t complete=now/3600*3600;
+ AnnualHour h={};HistorySample prev={};
+ auto flush=[&](){
+  if(!h.t||h.t<=annualLast||h.t>=complete)return;
+  String path=annualPath(h.t/ANNUAL_BLOCK);
+  File f=LittleFS.open(path.c_str(),"a");
+  if(!f){annualErrors++;return;}
+  size_t n=f.write((const uint8_t*)&h,sizeof(h));f.close();
+  if(n==sizeof(h))annualLast=h.t;else annualErrors++;
+ };
+ for(size_t i=0;i<historyCount;i++){
+  HistorySample p=historyAt(i);
+  if(p.epoch<1700000000){prev=p;continue;}
+  uint32_t hour=p.epoch/3600*3600;
+  if(hour<=annualLast||hour>=complete){prev=p;continue;}
+  if(h.t!=hour){flush();h=AnnualHour{};h.t=hour;}
+  int16_t v[3]={p.outside10,p.room10,p.boiler10};
+  for(int k=0;k<3;k++){
+   if(v[k]<-400||v[k]>1100)continue;
+   if(!h.n[k])h.lo[k]=h.hi[k]=v[k];
+   else {h.lo[k]=min(h.lo[k],v[k]);h.hi[k]=max(h.hi[k],v[k]);}
+   h.sum[k]+=v[k];h.n[k]++;
+  }
+  if(prev.epoch&&p.epoch>prev.epoch&&p.epoch-prev.epoch<=900&&p.burnerSec>=prev.burnerSec){
+   uint32_t dt=p.epoch-prev.epoch,ds=p.burnerSec-prev.burnerSec;
+   if(ds<=dt+2){h.burn+=ds;h.covered+=dt;}
+  }
+  prev=p;
+ }
+ flush();
+ static uint32_t lastBlock=0;
+ if(lastBlock!=now/ANNUAL_BLOCK){lastBlock=now/ANNUAL_BLOCK;annualScanned=false;annualScan(now);}
+}
+static void annualSend(){
+ uint32_t now=time(nullptr);
+ if(now<1700000000||!historyFS){server.send(200,"application/json","[]");return;}
+ annualCollect(now);
+ int hours=constrain(server.arg("hours").toInt(),1,8760);
+ uint32_t cutoff=now-(uint32_t)hours*3600;
+ server.setContentLength(CONTENT_LENGTH_UNKNOWN);server.send(200,"application/json","");
+ String chunk="[";bool first=true;
+ for(uint32_t block=cutoff/ANNUAL_BLOCK;block<=now/ANNUAL_BLOCK;block++){
+  File f=LittleFS.open(annualPath(block).c_str(),"r");if(!f)continue;
+  AnnualHour h;
+  while(f.read((uint8_t*)&h,sizeof(h))==sizeof(h)){
+   if(h.t<cutoff||h.t>now)continue;
+   String item=String(first?"":",")+"{\"t\":"+String(h.t)+",\"burn\":"+String(h.burn)+",\"covered\":"+String(h.covered);
+   const char* keys[3]={"a","r","b"};
+   for(int k=0;k<3;k++){
+    item+=",\""+String(keys[k])+"\":"+(h.n[k]?String(h.sum[k]/(10.f*h.n[k]),1):String("null"));
+    item+=",\""+String(keys[k])+"lo\":"+(h.n[k]?String(h.lo[k]/10.f,1):String("null"));
+    item+=",\""+String(keys[k])+"hi\":"+(h.n[k]?String(h.hi[k]/10.f,1):String("null"));
+   }
+   item+="}";first=false;
+   if(chunk.length()+item.length()>1800){server.sendContent(chunk);chunk="";}
+   chunk+=item;
+  }
+  f.close();
+ }
+ chunk+="]";server.sendContent(chunk);server.sendContent("");
+}
+
 static void historySample(){
 time_t t=time(nullptr);
   HistorySample h={t>1700000000?(uint32_t)t:0,(uint32_t)(millis()/1000),
     (int16_t)lroundf(outsideTemp*10),(int16_t)lroundf(roomTemp*10),(int16_t)lroundf(boilerTemp*10),
 (uint8_t)((burnerDemand?1:0)|(pumpDemand?2:0)|(simulationRunning?4:0)),burnerStarts,burnerSeconds,pumpSeconds};
 historyInsert(h);
+annualCollect((uint32_t)t);
 if(!historyFS)return;
 File f=LittleFS.open(HISTORY_FILE,"a");
 if(!f){historyWriteErrors++;
@@ -313,7 +412,7 @@ static String historyStatusJson(){
     "\",\"samples\":"+String(historyCount)+",\"intervalSeconds\":300,\"burnerStarts\":"+String(burnerStarts)+
     ",\"burnerSeconds\":"+String(burnerSeconds)+",\"pumpSeconds\":"+String(pumpSeconds)+
     ",\"oilRate\":"+String(oilLitersPerHour,2)+",\"estimatedLiters\":"+String(burnerSeconds*oilLitersPerHour/3600.f,3)+
-",\"writeErrors\":"+String(historyWriteErrors)+"}";
+",\"annualWriteErrors\":"+String(annualErrors)+",\"writeErrors\":"+String(historyWriteErrors)+"}";
 }
 static void historySendJson(){
   int hours=server.hasArg("hours")?server.arg("hours").toInt():24;
@@ -2199,6 +2298,7 @@ server.on("/api/storage/flash-probe",HTTP_GET,[]{
 });
 server.on("/api/history/status",HTTP_GET,[]{server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",historyStatusJson());});
 server.on("/api/history",HTTP_GET,[]{historySendJson();});
+server.on("/api/history/annual",HTTP_GET,[]{annualSend();});
 server.on("/api/history.csv",HTTP_GET,[]{historyCsv();});
  server.on("/api/oilrate",HTTP_POST,[]{
 if(!server.hasArg("rate")){server.send(400,"text/plain","rate fehlt");
