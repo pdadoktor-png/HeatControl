@@ -653,7 +653,7 @@ static const char* pumpReason(){
 if(!pumpDemand)return "Kein Heizbedarf";
 if(pumpMode==1)return "Handbetrieb";
 if(pumpFrostRequest)return "Frostschutz";
-if(pumpHeatRequest)return "Witterungsgefuehrter Heizbetrieb";
+if(pumpHeatRequest)return "Witterungsgeführter Heizbetrieb";
 if(pumpOverrunRemaining()>0)return "Pumpennachlauf";
 return "Automatik";
 }
@@ -1081,9 +1081,9 @@ String burnerBlockReason(){
  if(!simulationRunning)return "Regelung gesperrt";
  if(!manualMode && !automatic)return "Automatik ausgeschaltet";
  if(!manualMode && !clockValid && (scheduleEnabled || holidayEnabled))return "Uhrzeit fehlt";
- if(manualMode && !manualBurner)return "Handbetrieb: Brenner AUS";
+ if(manualMode && !manualBurner)return "Manuell: Brenneranforderung AUS";
  if(!manualMode && burnerLockRemaining()>0 && !burnerDemand)return "Mindestpause";
- return "Keine Stoerung";
+ return "Keine Störung";
 }
 String json() {
   String s="{\"version\":\"" HEATCONTROL_VERSION "\",\"build\":\"" HEATCONTROL_BUILD_NUMBER "\",\"git\":\"" HEATCONTROL_GIT_SHA "\",\"inputMode\":"+String(inputMode)+",\"potiReady\":"+String(inputMode==1 && sensor[0].valid && sensor[2].valid?"true":"false")+",\"outside\":"+jsonFloat(outsideTemp,1)+",\"room\":"+jsonFloat(roomTemp,1)+
@@ -1142,7 +1142,7 @@ static void refreshDisplay();
 static void touchManualMode(lv_event_t *e){
  bool hand=(intptr_t)lv_event_get_user_data(e)==1;
  manualMode=hand;automatic=!hand;manualBurner=false;manualPump=false;
- eventLog("BETRIEB",hand?"Touch: Handbetrieb":"Touch: Automatik");
+ eventLog("BETRIEB",hand?"Touch: Handbetrieb":"Touch: Automatikbetrieb");
  setVirtualBurner(false);pumpDemand=false;refreshDisplay();
 }
 static void touchManualOutputs(lv_event_t *e){
@@ -1659,7 +1659,7 @@ snprintf(buffer,sizeof(buffer),
 "Pumpe %s  %s\n"
 "Nachlauf %lu s  Sommer %s  Frost %s\n"
 "Sensoren %s  Uhr %s  Urlaub %s",
-stamp,manualMode?"HAND":"AUTOMATIK",simulationRunning?"AKTIV":"GESPERRT",
+stamp,manualMode?"HAND":"AUTO",simulationRunning?"AKTIV":"GESPERRT",
 aText,rText,bText,sText,slope,
 burnerDemand?"EIN":"AUS",lock,
 pumpDemand?"EIN":"AUS",pumpText.c_str(),
@@ -1728,7 +1728,7 @@ static bool relayBenchAuto=false;
 // Beim Start nach erfolgreicher PCF-Initialisierung automatisch freigeben (nur Niedervolt-Pruefstand).
 static void relayBenchStop(const char *reason){
 if(relayBenchAuto){relayBenchAuto=false;
-  eventLog("RELAIS",String("Pruefstand-Automatik AUS: ")+reason);
+  eventLog("RELAIS",String("Relaisfreigabe (Niedervolt-Test) AUS: ")+reason);
   }
 }
 
@@ -1848,7 +1848,7 @@ eventLog("RELAIS",String("P0=")+((wanted&1)?"AUS":"EIN")+", P1="+((wanted&2)?"AU
 static bool relayBenchStart(){
 if(!pcfPresent || !pcfOutputHealthy || relayOtaInProgress || !simulationRunning || !automatic || relayTestActive)return false;
 relayBenchAuto=true;
-eventLog("RELAIS","Pruefstand-Automatik dauerhaft aktiviert (bis AUS/Neustart/Fehler)");
+eventLog("RELAIS","Relaisfreigabe für Niedervolt-Test aktiviert (bis AUS/Neustart/Fehler)");
 relayUpdate();
 return true;
 }
@@ -1910,7 +1910,7 @@ lcdBrightness=(uint8_t)constrain((int)prefs.getUChar("lcdBright",80),10,100);
 lcdTimeoutSec=(uint16_t)constrain((int)prefs.getUInt("lcdTimeout",120),0,3600);
 historyInit();
 eventLoadFromFlash();
-eventLog("SYSTEM","Neustart; PCF8574 wird initialisiert; Niedervolt-Pruefstand");
+eventLog("SYSTEM","Neustart; PCF8574 wird initialisiert (Niedervolt-Test)");
 initProgram();
  inputMode=prefs.getUChar("inputMode",1)==0?0:1;
  virtualOutside=prefs.getFloat("simOutside",10.f);
@@ -2394,7 +2394,7 @@ server.send(200,"application/json",relayDiagnosticJson());
 });
 server.on("/api/relay/off",HTTP_POST,[]{relayBenchStop("Manuell AUS");relayTestStop("Manuell AUS");server.send(200,"application/json",relayDiagnosticJson());});
  server.on("/api/relay/bench/start",HTTP_POST,[]{
-if(inputMode==0 || !relayBenchStart()){server.send(409,"text/plain","Nur bei laufender Simulation, Automatik und erkanntem PCF8574 moeglich");
+if(inputMode==0 || !relayBenchStart()){server.send(409,"text/plain","Nur bei aktiver Regelung, Automatikbetrieb und erkanntem PCF8574 möglich");
    return;
    }
 server.send(200,"application/json",relayDiagnosticJson());
@@ -2672,15 +2672,15 @@ if(!logInit){logInit=true;
    eventLog("BRENNER",String("Startzustand ")+(burnerDemand?"EIN":"AUS"));
    eventLog("PUMPE",String("Startzustand ")+(pumpDemand?"EIN":"AUS"));
    }
-if(prevSim!=simulationRunning){eventLog("SIMULATION",simulationRunning?"Simulation gestartet":"Simulation pausiert");
+if(prevSim!=simulationRunning){eventLog("SIMULATION",simulationRunning?"Regelung gestartet":"Regelung gestoppt");
    prevSim=simulationRunning;
    }
-if(prevPermitted!=permitted){eventLog("FREIGABE",permitted?"Freigabe erteilt":"Freigabe entzogen: Automatik/Simulation/Uhr/Sensoren pruefen");
+if(prevPermitted!=permitted){eventLog("FREIGABE",permitted?"Freigabe erteilt":"Freigabe entzogen: Betriebsart, Regelung, Uhrzeit und Sensoren prüfen");
    prevPermitted=permitted;
    }
-if(previousDemand!=burnerDemand){eventLog("BRENNER",String("Virtuelle Anforderung ")+(burnerDemand?"EIN: Kessel unter Einschaltschwelle":"AUS: Sollgrenze erreicht oder Freigabe entzogen")+", Kessel="+String(boilerTemp,1)+", Soll="+String(set,1));
+if(previousDemand!=burnerDemand){eventLog("BRENNER",String("Anforderung ")+(burnerDemand?"EIN: Kessel unter Einschaltschwelle":"AUS: Sollgrenze erreicht oder Freigabe entzogen")+", Kessel="+String(boilerTemp,1)+", Soll="+String(set,1));
    }
-if(prevPump!=pumpDemand){eventLog("PUMPE",String("Virtuelle Anforderung ")+(pumpDemand?"EIN":"AUS")+", Ursache="+pumpReason()+", Frost="+String(pumpFrostRequest?"ja":"nein")+", Nachlauf="+String(pumpOverrunRemaining())+"s");
+if(prevPump!=pumpDemand){eventLog("PUMPE",String("Anforderung ")+(pumpDemand?"EIN":"AUS")+", Ursache="+pumpReason()+", Frost="+String(pumpFrostRequest?"ja":"nein")+", Nachlauf="+String(pumpOverrunRemaining())+"s");
    prevPump=pumpDemand;
    }
    if(simulationRunning){
