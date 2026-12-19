@@ -5,7 +5,7 @@
 #ifndef HEATCONTROL_BUILD_NUMBER
 #define HEATCONTROL_BUILD_NUMBER "0"
 #endif
-#define HEATCONTROL_VERSION "0.6.1"
+#define HEATCONTROL_VERSION "0.6.2"
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <WebServer.h>
@@ -21,7 +21,7 @@
 #include "RoomSource.h"
 #include "CircuitControl.h"
 
-// HeatControl v0.6.1: optionale Zusatzkreis-Messung und Mischer-Vorschau.
+// HeatControl v0.6.2: speichersparender LCD-Seitenaufbau und Startdiagnose.
 // Basis: v0.5.9, Simulation mit Niedervolt-Pruefstand-Automatik.
 // OTA nur im Heim-WLAN (STA), nie im offenen Test-Access-Point.
 #ifndef HEATCONTROL_OTA_PASSWORD
@@ -777,9 +777,14 @@ static constexpr float TEMP_BETA[3]={NTC_A0_BETA,NTC_A1_BETA,NTC_A2_BETA};
 static constexpr float TEMP_R25[3]={NTC_A0_R25,NTC_A1_R25,NTC_A2_R25};
 uint32_t lastSensorPoll=0;
 // Individuelle gleitende Mittelung. Messzyklus ca. 1,5 s; 0 = Rohwert.
-static constexpr uint16_t TEMP_FILTER_CAPACITY=1200; // 30 min bei 1,5 s
+static constexpr uint16_t TEMP_FILTER_CAPACITIES[5]={1200,600,80,80,80}; // 1800/900/120 s bei 1,5 s
 uint16_t tempFilterSeconds[5]={300,120,20,20,20};
-float tempSamples[5][TEMP_FILTER_CAPACITY]={};
+static float tempSamplesOutside[TEMP_FILTER_CAPACITIES[0]]={};
+static float tempSamplesRoom[TEMP_FILTER_CAPACITIES[1]]={};
+static float tempSamplesBoiler[TEMP_FILTER_CAPACITIES[2]]={};
+static float tempSamplesFlow[TEMP_FILTER_CAPACITIES[3]]={};
+static float tempSamplesReturn[TEMP_FILTER_CAPACITIES[4]]={};
+static float* const tempSamples[5]={tempSamplesOutside,tempSamplesRoom,tempSamplesBoiler,tempSamplesFlow,tempSamplesReturn};
 float rawTemperature[5]={NAN,NAN,NAN,NAN,NAN};
 uint16_t tempSampleCount[5]={},tempSampleNext[5]={};
 float tempSampleSum[5]={};
@@ -787,18 +792,19 @@ static void clearTempFilter(uint8_t channel){
  tempSampleCount[channel]=0;tempSampleNext[channel]=0;tempSampleSum[channel]=0;
 }
 static float smoothTemperature(uint8_t channel,float value){
- const uint16_t wanted=(uint16_t)constrain((int)((tempFilterSeconds[channel]*1000UL+1499UL)/1500UL),1,(int)TEMP_FILTER_CAPACITY);
+ const uint16_t capacity=TEMP_FILTER_CAPACITIES[channel];
+ const uint16_t wanted=(uint16_t)constrain((int)((tempFilterSeconds[channel]*1000UL+1499UL)/1500UL),1,(int)capacity);
  while(tempSampleCount[channel]>wanted){
-  const uint16_t oldest=(tempSampleNext[channel]+TEMP_FILTER_CAPACITY-tempSampleCount[channel])%TEMP_FILTER_CAPACITY;
+  const uint16_t oldest=(tempSampleNext[channel]+capacity-tempSampleCount[channel])%capacity;
   tempSampleSum[channel]-=tempSamples[channel][oldest];tempSampleCount[channel]--;
  }
  if(tempSampleCount[channel]==wanted){
-  const uint16_t oldest=(tempSampleNext[channel]+TEMP_FILTER_CAPACITY-tempSampleCount[channel])%TEMP_FILTER_CAPACITY;
+  const uint16_t oldest=(tempSampleNext[channel]+capacity-tempSampleCount[channel])%capacity;
   tempSampleSum[channel]-=tempSamples[channel][oldest];tempSampleCount[channel]--;
  }
  tempSamples[channel][tempSampleNext[channel]]=value;
  tempSampleSum[channel]+=value;tempSampleCount[channel]++;
- tempSampleNext[channel]=(tempSampleNext[channel]+1)%TEMP_FILTER_CAPACITY;
+ tempSampleNext[channel]=(tempSampleNext[channel]+1)%capacity;
  return tempFilterSeconds[channel]==0?value:tempSampleSum[channel]/tempSampleCount[channel];
 }
 bool adsPing(){
@@ -1277,7 +1283,11 @@ static const int menuOrder[]={Overview,Curve,Mixer,Pump,Schedule,Holiday,Tank,St
 static uint8_t lcdSensorSelection=0;
 static String lcdOutputFeedback;
 
-static int activeTab=0;
+static int activeTab=-1,requestedTab=Overview;
+static lv_obj_t *lcdPageRoot=nullptr;
+static uint32_t lcdPageGeneration=0;
+static bool lcdReady=false;
+static void lcdPageService();
 static lv_obj_t *schedInfo=nullptr,*holidayInfo=nullptr,*overviewInfo=nullptr,*touchFeedback=nullptr;
 static lv_obj_t *scheduleFeedback=nullptr,*holidayFeedback=nullptr;
 static uint32_t feedbackUntil=0;
@@ -1335,14 +1345,12 @@ if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Auswahl / Einstellung ue
 if(holidayFeedback)lv_label_set_text(holidayFeedback,"Einstellung uebernommen");
 refreshDisplay();
 }
-static void selectTab(int index){if(index<0||index>=PageCount)return;
-if(index==Mixer&&!extensions.mixer())index=System;
-activeTab=index;
-for(int i=0;i<PageCount;i++)if(pages[i])lv_obj_set_hidden(pages[i],i!=index);
-if(pageTitle)lv_label_set_text(pageTitle,pageNames[index]);
+static void selectTab(int index){
+ if(index<0||index>=PageCount)return;
+ requestedTab=(index==Mixer&&!extensions.mixer())?System:index;
 }
-static void tabClick(lv_event_t *e){selectTab((int)(intptr_t)lv_event_get_user_data(e));refreshDisplay();
-}
+// Keine Loeschung/Neuerzeugung von LVGL-Objekten im Button-Callback.
+static void tabClick(lv_event_t *e){selectTab((int)(intptr_t)lv_event_get_user_data(e));}
 static void nextDay(lv_event_t *e){selectedDay=(selectedDay+7+(int)(intptr_t)lv_event_get_user_data(e))%7;
 }
 static void nextPhase(lv_event_t *e){selectedPhase=(selectedPhase+3+(int)(intptr_t)lv_event_get_user_data(e))%3;
@@ -1689,47 +1697,33 @@ if(!originalTouchRead)Serial.println("TOUCH CAL: Kein Pointer-Callback gefunden"
 static void touchCalButton(lv_event_t *){touchCalRequested=true;
 }
 
-static void initDisplay(){
-Serial.println("DISPLAY: smartdisplay_init begin");
-smartdisplay_init();
-Serial.println("DISPLAY: smartdisplay_init done");
-lcdLastTouchMs=millis();lcdApplyBrightness();
-touchCalInstall();
-lv_obj_t *screen=lv_scr_act();
-lv_obj_set_style_bg_color(screen,lv_color_hex(0x142434),0);
-lv_obj_set_style_text_color(screen,lv_color_hex(0xFFFFFF),0);
-// Globaler Fussbereich, auf allen vier LCD-Tabs sichtbar.
-lv_obj_t *brand=lv_label_create(screen);
-lv_label_set_text(brand,"HeatControl by HK 2026 | v" HEATCONTROL_VERSION " | Git " HEATCONTROL_GIT_SHA);
-lv_obj_set_style_text_font(brand,&lv_font_montserrat_14,0);
-lv_obj_set_style_text_color(brand,lv_color_hex(0xC9D8E8),0);
-lv_obj_set_style_bg_color(brand,lv_color_hex(0x142434),0);
-lv_obj_set_style_bg_opa(brand,LV_OPA_COVER,0);
-lv_obj_set_style_pad_left(brand,6,0);
-lv_obj_set_style_pad_right(brand,6,0);
-lv_obj_set_pos(brand,0,252);
-lv_obj_set_size(brand,480,20);
-makeButton(screen,"Menue",4,0,88,tabClick,Menu);
-pageTitle=makeLabel(screen,pageNames[Overview],106,8);
-makeButton(screen,"Uebersicht",360,0,116,tabClick,Overview);
-for(int i=0;i<PageCount;i++){
-pages[i]=lv_obj_create(screen);
-    lv_obj_set_pos(pages[i],0,32);
-    lv_obj_set_size(pages[i],480,220);
-lv_obj_set_style_bg_opa(pages[i],LV_OPA_TRANSP,0);
-    lv_obj_set_style_border_width(pages[i],0,0);
-lv_obj_set_style_pad_all(pages[i],0,0);
-    lv_obj_set_scrollbar_mode(pages[i],LV_SCROLLBAR_MODE_OFF);
-    // Jede Tab-Seite braucht ihre eigene Textfarbe (Styles werden nicht von Geschwister-Tabs geerbt).
-lv_obj_set_style_text_color(pages[i],lv_color_hex(0xFFFFFF),0);
-lv_obj_set_style_text_opa(pages[i],LV_OPA_COVER,0);
-lv_obj_set_style_text_font(pages[i],&lv_font_montserrat_14,0);
-if(i!=Overview&&i!=Curve&&i!=Schedule&&i!=Holiday&&i!=Menu){
- pageInfo[i]=makeLabel(pages[i],"",10,6);
- lv_obj_set_width(pageInfo[i],460);lv_label_set_long_mode(pageInfo[i],LV_LABEL_LONG_WRAP);
+// Only one content page exists at a time.  The navigation and footer stay alive.
+static void printDisplayMemory(const char* stage){
+ Serial.printf("DISPLAY: %s | heap frei %lu | min %lu | PSRAM frei %lu\n",stage,(unsigned long)ESP.getFreeHeap(),(unsigned long)ESP.getMinFreeHeap(),(unsigned long)ESP.getFreePsram());
+#if defined(LV_USE_STDLIB_MALLOC) && LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
+ lv_mem_monitor_t m{};
+ lv_mem_monitor(&m);
+ Serial.printf("DISPLAY: LVGL frei %lu | groesster Block %lu\n",(unsigned long)m.free_size,(unsigned long)m.free_biggest_size);
+#endif
 }
-
-  }
+static void resetPagePointers(){
+ statusLabel=tempLabel=curveLabel=modeLabel=statsLabel=nullptr;
+ curveLine=marker=graphLabel=boilerLine=targetLine=nullptr;
+ schedInfo=holidayInfo=overviewInfo=touchFeedback=nullptr;
+ scheduleFeedback=holidayFeedback=regulationButtonLabel=nullptr;
+ extensionSensorsLabel=extensionMixerLabel=extensionStatusLabel=nullptr;
+ for(int i=0;i<PageCount;i++){pages[i]=pageInfo[i]=menuButtons[i]=nullptr;}
+ for(int i=0;i<6;i++)temperatureTiles[i]=temperatureCards[i]=nullptr;
+ feedbackUntil=0;
+}
+static void buildContentPage(int index){
+ if(index!=Overview&&index!=Curve&&index!=Schedule&&index!=Holiday&&index!=Menu){
+  pageInfo[index]=makeLabel(lcdPageRoot,"",10,6);
+  lv_obj_set_width(pageInfo[index],460);
+  lv_label_set_long_mode(pageInfo[index],LV_LABEL_LONG_WRAP);
+ }
+ switch(index){
+ case Curve: {
 lv_obj_t *root=pages[1];
 lv_obj_set_style_bg_color(root,lv_color_hex(0x142434),0);
 lv_obj_set_style_text_color(root,lv_color_hex(0xFFFFFF),0);
@@ -1759,12 +1753,12 @@ lv_obj_set_size(marker,11,11);
 lv_obj_set_style_radius(marker,LV_RADIUS_CIRCLE,0);
 lv_obj_set_style_bg_color(marker,lv_color_hex(0xFFB84A),0);
 lv_obj_set_style_border_width(marker,0,0);
-graphLabel=makeLabel(root,"",10,123);
-tempLabel=makeLabel(root,"",10,140);
-curveLabel=makeLabel(root,"",10,157);
-statusLabel=makeLabel(root,"",10,222);
-modeLabel=makeLabel(root,"",290,222);
-statsLabel=makeLabel(root,"",10,240);
+graphLabel=makeLabel(root,"",10,117);
+tempLabel=makeLabel(root,"",10,134);
+curveLabel=makeLabel(root,"",10,151);
+statusLabel=makeLabel(root,"",10,168);
+modeLabel=makeLabel(root,"",279,168);
+statsLabel=nullptr;
 makeButton(root,"Steil -",4,184,76,adjustSlope,-1);
 makeButton(root,"Steil +",83,184,76,adjustSlope,1);
 makeButton(root,"Niv -",162,184,76,adjustLevel,-1);
@@ -1774,6 +1768,9 @@ makeButton(root,"Hyst +",399,184,76,adjustHysteresis,1);
 
 
 
+ break;
+ }
+ case Overview: {
 lv_obj_t *overview=pages[0];
 const char* tileNames[]={"Aussen","Raum","Kessel","Kessel-Soll","Vorlauf","Ruecklauf"};
 for(int i=0;i<6;i++){
@@ -1793,25 +1790,31 @@ makeButton(overview,"Manuell",164,153,151,touchManualMode,1);
 regulationButtonLabel=makeButton(overview,"Regelung AUS",322,153,151,lcdRegulationToggle,0);
 touchFeedback=makeLabel(overview,"",8,191);
 lv_obj_set_width(touchFeedback,464);lv_label_set_long_mode(touchFeedback,LV_LABEL_LONG_WRAP);
+ break;
+ }
+ case Schedule: {
 lv_obj_t *schedule=pages[2];
 schedInfo=makeLabel(schedule,"",8,6);
 lv_obj_set_width(schedInfo,460);
   lv_label_set_long_mode(schedInfo,LV_LABEL_LONG_WRAP);
-makeButton(schedule,"Tag -",8,78,82,nextDay,-1);
-makeButton(schedule,"Tag +",98,78,82,nextDay,1);
-makeButton(schedule,"Phase -",188,78,90,nextPhase,-1);
-makeButton(schedule,"Phase +",286,78,90,nextPhase,1);
-makeButton(schedule,"Von -",8,122,82,adjustPhase,-1);
-makeButton(schedule,"Von +",98,122,82,adjustPhase,-2);
-makeButton(schedule,"Bis -",188,122,82,adjustPhase,1);
-makeButton(schedule,"Bis +",278,122,82,adjustPhase,2);
-makeButton(schedule,"Phase EIN/AUS",8,170,160,togglePhase,0);
-makeButton(schedule,"Plan EIN/AUS",178,170,160,toggleSchedule,0);
-makeButton(schedule,"Phase °C -",8,205,108,adjustScheduleRoom,-1);
-makeButton(schedule,"Phase °C +",128,205,108,adjustScheduleRoom,1);
-makeButton(schedule,"Absenk -",248,205,108,adjustScheduleRoom,-2);
-makeButton(schedule,"Absenk +",368,205,108,adjustScheduleRoom,2);
+makeButton(schedule,"Tag -",8,76,82,nextDay,-1);
+makeButton(schedule,"Tag +",98,76,82,nextDay,1);
+makeButton(schedule,"Phase -",188,76,90,nextPhase,-1);
+makeButton(schedule,"Phase +",286,76,90,nextPhase,1);
+makeButton(schedule,"Von -",8,112,82,adjustPhase,-1);
+makeButton(schedule,"Von +",98,112,82,adjustPhase,-2);
+makeButton(schedule,"Bis -",188,112,82,adjustPhase,1);
+makeButton(schedule,"Bis +",278,112,82,adjustPhase,2);
+makeButton(schedule,"Phase EIN/AUS",8,148,160,togglePhase,0);
+makeButton(schedule,"Plan EIN/AUS",178,148,160,toggleSchedule,0);
+makeButton(schedule,"Phase °C -",8,184,108,adjustScheduleRoom,-1);
+makeButton(schedule,"Phase °C +",128,184,108,adjustScheduleRoom,1);
+makeButton(schedule,"Absenk -",248,184,108,adjustScheduleRoom,-2);
+makeButton(schedule,"Absenk +",368,184,108,adjustScheduleRoom,2);
 scheduleFeedback=makeLabel(schedule,"Bereit",8,57);
+ break;
+ }
+ case Holiday: {
 lv_obj_t *holiday=pages[3];
 holidayInfo=makeLabel(holiday,"",8,8);
 lv_obj_set_width(holidayInfo,460);
@@ -1824,18 +1827,28 @@ makeButton(holiday,"Urlaub EIN/AUS",8,152,170,toggleHoliday,0);
 makeButton(holiday,"Temp -",188,152,110,adjustHolidayTemp,-1);
 makeButton(holiday,"Temp +",308,152,110,adjustHolidayTemp,1);
 holidayFeedback=makeLabel(holiday,"Bereit",8,201);
+ break;
+ }
+ case Menu: {
 lv_obj_t *menu=pages[Menu];
-for(int i=0;i<12;i++)
+for(int i=0;i<12;i++){
  menuButtons[menuOrder[i]]=lv_obj_get_parent(makeButton(menu,pageNames[menuOrder[i]],5+(i%3)*158,8+(i/3)*49,151,tabClick,menuOrder[i]));
+}
+ break;
+ }
+ case Mixer: {
 lv_obj_t *mp=pages[Mixer];
-makeButton(mp,"Aus",5,93,110,lcdMixerCommand,0);
-makeButton(mp,"Auto-Vorschau",124,93,171,lcdMixerCommand,1);
-makeButton(mp,"Manuell",304,93,170,lcdMixerCommand,2);
-makeButton(mp,"AUF",5,131,150,lcdMixerCommand,4);
-makeButton(mp,"STOPP",164,131,150,lcdMixerCommand,3);
-makeButton(mp,"ZU",323,131,150,lcdMixerCommand,5);
+makeButton(mp,"Aus",5,84,110,lcdMixerCommand,0);
+makeButton(mp,"Auto-Vorschau",124,84,171,lcdMixerCommand,1);
+makeButton(mp,"Manuell",304,84,170,lcdMixerCommand,2);
+makeButton(mp,"AUF",5,119,150,lcdMixerCommand,4);
+makeButton(mp,"STOPP",164,119,150,lcdMixerCommand,3);
+makeButton(mp,"ZU",323,119,150,lcdMixerCommand,5);
 const char* mixLabels[]={"Band -","Band +","Max -","Max +","Impuls -","Impuls +","Pause -","Pause +"};
-for(int i=0;i<8;i++)makeButton(mp,mixLabels[i],5+(i%4)*119,170+(i/4)*38,113,lcdMixerSetting,(i%2?1:-1)*(i/2+1));
+for(int i=0;i<8;i++)makeButton(mp,mixLabels[i],5+(i%4)*119,154+(i/4)*33,113,lcdMixerSetting,(i%2?1:-1)*(i/2+1));
+ break;
+ }
+ case Pump: {
 lv_obj_t *pp=pages[Pump];
 makeButton(pp,"Pumpenmodus",6,94,152,lcdPumpSetting,1);
 makeButton(pp,"Nachlauf -",165,94,150,lcdPumpSetting,-2);
@@ -1844,13 +1857,19 @@ makeButton(pp,"Sommer -",6,132,113,lcdPumpSetting,-3);
 makeButton(pp,"Sommer +",124,132,113,lcdPumpSetting,3);
 makeButton(pp,"Frost -",242,132,113,lcdPumpSetting,-4);
 makeButton(pp,"Frost +",360,132,113,lcdPumpSetting,4);
-makeButton(pp,"Brenner + Pumpe EIN",6,170,230,touchManualOutputs,1);
-makeButton(pp,"Nur Pumpe EIN",242,170,232,touchManualOutputs,2);
-makeButton(pp,"Beide AUS",6,208,230,touchManualOutputs,0);
+makeButton(pp,"Brenner + Pumpe",6,184,158,touchManualOutputs,1);
+makeButton(pp,"Nur Pumpe EIN",168,184,151,touchManualOutputs,2);
+makeButton(pp,"Beide AUS",323,184,151,touchManualOutputs,0);
+ break;
+ }
+ case Sensors: {
 lv_obj_t *sp=pages[Sensors];
 makeButton(sp,"Sensor waehlen",6,165,155,lcdSensorSetting,0);
 makeButton(sp,"Mittelung -5 s",165,165,150,lcdSensorSetting,-1);
 makeButton(sp,"Mittelung +5 s",324,165,150,lcdSensorSetting,1);
+ break;
+ }
+ case System: {
 lv_obj_t *sys=pages[System];
 makeButton(sys,"Licht -",6,92,113,lcdDisplaySetting,-1);
 makeButton(sys,"Licht +",124,92,113,lcdDisplaySetting,1);
@@ -1861,13 +1880,77 @@ extensionStatusLabel=makeLabel(sys,"",8,165);
 lv_obj_set_width(extensionStatusLabel,464);lv_label_set_long_mode(extensionStatusLabel,LV_LABEL_LONG_WRAP);
 extensionSensorsLabel=makeButton(sys,"Zusatzsensoren AUS",6,186,230,lcdExtensionCommand,0);
 extensionMixerLabel=makeButton(sys,"Mischer-Vorschau AUS",242,186,232,lcdExtensionCommand,1);
+ break;
+ }
+ default: break; // Read-only pages need only pageInfo.
+ }
+}
+static void lcdPageService(){
+ if(!lcdReady||!lcdPageRoot)return;
+ if(requestedTab==Mixer&&!extensions.mixer())requestedTab=System;
+ if(activeTab==requestedTab)return;
+ const int next=requestedTab;
+ Serial.printf("DISPLAY: Seite %s erstellen\n",pageNames[next]);
+ // Called only outside the input event dispatcher, after lv_timer_handler().
+ lv_obj_clean(lcdPageRoot);
+ lv_obj_scroll_to_y(lcdPageRoot,0,LV_ANIM_OFF);
+ lv_obj_set_scrollable(lcdPageRoot,next==Events);
+ resetPagePointers();
+ activeTab=next;
+ pages[next]=lcdPageRoot;
+ ++lcdPageGeneration;
+ lv_label_set_text(pageTitle,pageNames[next]);
+ buildContentPage(next);
+ refreshDisplay();
+ printDisplayMemory(pageNames[next]);
+}
+static void initDisplay(){
+Serial.println("DISPLAY: smartdisplay_init begin");
+smartdisplay_init();
+Serial.println("DISPLAY: smartdisplay_init done");
+printDisplayMemory("nach Treiber");
+lcdLastTouchMs=millis();lcdApplyBrightness();
+touchCalInstall();
+lv_obj_t *screen=lv_scr_act();
+lv_obj_set_style_bg_color(screen,lv_color_hex(0x142434),0);
+lv_obj_set_style_text_color(screen,lv_color_hex(0xFFFFFF),0);
+// Globaler Fussbereich, auf allen vier LCD-Tabs sichtbar.
+lv_obj_t *brand=lv_label_create(screen);
+lv_label_set_text(brand,"HeatControl by HK 2026 | v" HEATCONTROL_VERSION " | Git " HEATCONTROL_GIT_SHA);
+lv_obj_set_style_text_font(brand,&lv_font_montserrat_14,0);
+lv_obj_set_style_text_color(brand,lv_color_hex(0xC9D8E8),0);
+lv_obj_set_style_bg_color(brand,lv_color_hex(0x142434),0);
+lv_obj_set_style_bg_opa(brand,LV_OPA_COVER,0);
+lv_obj_set_style_pad_left(brand,6,0);
+lv_obj_set_style_pad_right(brand,6,0);
+lv_obj_set_pos(brand,0,252);
+lv_obj_set_size(brand,480,20);
+makeButton(screen,"Menue",4,0,88,tabClick,Menu);
+pageTitle=makeLabel(screen,pageNames[Overview],106,8);
+makeButton(screen,"Uebersicht",360,0,116,tabClick,Overview);
+lcdPageRoot=lv_obj_create(screen);
+lv_obj_set_pos(lcdPageRoot,0,32);
+lv_obj_set_size(lcdPageRoot,480,220);
+lv_obj_set_style_bg_color(lcdPageRoot,lv_color_hex(0x142434),0);
+lv_obj_set_style_bg_opa(lcdPageRoot,LV_OPA_COVER,0);
+lv_obj_set_style_border_width(lcdPageRoot,0,0);
+lv_obj_set_style_pad_all(lcdPageRoot,0,0);
+lv_obj_set_style_radius(lcdPageRoot,0,0);
+lv_obj_set_scrollbar_mode(lcdPageRoot,LV_SCROLLBAR_MODE_OFF);
+lv_obj_set_scrollable(lcdPageRoot,false);
+lv_obj_set_style_text_color(lcdPageRoot,lv_color_hex(0xFFFFFF),0);
+lv_obj_set_style_text_opa(lcdPageRoot,LV_OPA_COVER,0);
+lv_obj_set_style_text_font(lcdPageRoot,&lv_font_montserrat_14,0);
+lcdReady=true;
 selectTab(Overview);
+lcdPageService();
 Serial.println("DISPLAY: LVGL objects created");
 }
 static void refreshExtensionLayout(){
  static int previousFlags=-1;
- if(previousFlags==(int)extensions.flags())return;
- previousFlags=extensions.flags();
+ static uint32_t previousPageGeneration=0;
+ if(previousFlags==(int)extensions.flags()&&previousPageGeneration==lcdPageGeneration)return;
+ previousFlags=extensions.flags();previousPageGeneration=lcdPageGeneration;
  if(activeTab==Mixer&&!extensions.mixer())selectTab(System);
  if(!extensions.sensors()&&lcdSensorSelection>=3)lcdSensorSelection=0;
  int pos=0;
@@ -1892,19 +1975,20 @@ static void refreshExtensionLayout(){
  }
 }
 static void refreshDisplay(){
-if(!tempLabel)return;
+if(!lcdReady||activeTab<0)return;
 refreshExtensionLayout();
 char buffer[256];
+const bool outsideValid=isfinite(outsideTemp);
+const bool boilerValid=isfinite(boilerTemp);
+const float setpoint=desiredBoiler();
+const bool setpointValid=isfinite(setpoint);
+if(activeTab==Curve&&curveLine&&boilerLine&&targetLine&&marker){
 for(int i=0;i<16;i++){
   float a=-20.0f+i*3.0f;
   curvePoints[i].x=(int)((a+20.0f)/45.0f*GW);
   curvePoints[i].y=graphY(graphSetpoint(a))-GY;
 }
 lv_line_set_points(curveLine,curvePoints,16);
-const bool outsideValid=isfinite(outsideTemp);
-const bool boilerValid=isfinite(boilerTemp);
-const float setpoint=desiredBoiler();
-const bool setpointValid=isfinite(setpoint);
 if(boilerValid){
   int by=constrain(graphY(boilerTemp)-GY,0,GH);
   boilerPoints[0]={0,(decltype(boilerPoints[0].y))by};
@@ -1923,13 +2007,14 @@ if(outsideValid && setpointValid){
   lv_obj_set_pos(marker,constrain(graphX(outsideTemp),GX,GX+GW)-5,graphY(setpoint)-5);
   lv_obj_set_hidden(marker, false);
 } else lv_obj_set_hidden(marker, true);
+}
 // Display temperatures are held for 20 seconds; control uses fresh filtered readings.
 static uint32_t lastVisibleTempMs=0;
 static float visibleTemp[3]={NAN,NAN,NAN};
 if(lastVisibleTempMs==0 || millis()-lastVisibleTempMs>=20000UL ||
-   (isfinite(visibleTemp[0]) && !outsideValid) ||
-   (isfinite(visibleTemp[1]) && !isfinite(roomTemp)) ||
-   (isfinite(visibleTemp[2]) && !boilerValid)){
+   (isfinite(visibleTemp[0]) != outsideValid) ||
+   (isfinite(visibleTemp[1]) != isfinite(roomTemp)) ||
+   (isfinite(visibleTemp[2]) != boilerValid)){
   visibleTemp[0]=outsideTemp;visibleTemp[1]=roomTemp;visibleTemp[2]=boilerTemp;
   lastVisibleTempMs=millis();
 }
@@ -1938,6 +2023,7 @@ if(isfinite(visibleTemp[0])) snprintf(aText,sizeof(aText),"%.1f C",visibleTemp[0
 if(isfinite(visibleTemp[1])) snprintf(rText,sizeof(rText),"%.1f C",visibleTemp[1]); else snprintf(rText,sizeof(rText),"--- C");
 if(isfinite(visibleTemp[2])) snprintf(bText,sizeof(bText),"%.1f C",visibleTemp[2]); else snprintf(bText,sizeof(bText),"--- C");
 if(setpointValid) snprintf(sText,sizeof(sText),"%.1f C",setpoint); else snprintf(sText,sizeof(sText),"--- C");
+if(activeTab==Curve&&graphLabel&&tempLabel&&curveLabel&&statusLabel&&modeLabel){
 snprintf(buffer,sizeof(buffer),"Aussen %s  ->  Soll %s",aText,sText);
 lv_label_set_text(graphLabel,buffer);
 snprintf(buffer,sizeof(buffer),"Raum %s    Kessel IST %s",rText,bText);
@@ -1952,7 +2038,13 @@ snprintf(buffer,sizeof(buffer),"Starts %lu  Laufzeit %lu:%02lu  Betrieb %lu:%02l
   (unsigned long)burnerStarts,
   (unsigned long)(burnerSeconds/60),(unsigned long)(burnerSeconds%60),
   (unsigned long)(simulationSeconds/60),(unsigned long)(simulationSeconds%60));
-lv_label_set_text(statsLabel,buffer);
+if(statsLabel)lv_label_set_text(statsLabel,buffer);
+}
+ if(feedbackUntil && (int32_t)(millis()-feedbackUntil)>=0){
+  if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Bereit");
+  if(holidayFeedback)lv_label_set_text(holidayFeedback,"Bereit");
+  feedbackUntil=0;
+ }
   if(overviewInfo){
  const float tileValues[]={visibleTemp[0],visibleTemp[1],visibleTemp[2],setpoint,flowTemp,returnTemp};
  for(int i=0;i<6;i++){
@@ -1964,11 +2056,6 @@ lv_label_set_text(statsLabel,buffer);
  burnerDemand?"EIN":"AUS",pumpDemand?"EIN":"AUS",extensions.mixer()?" | Mischer-Vorschau ":"",extensions.mixer()?mixerDirectionName():"");
  lv_label_set_text(overviewInfo,buffer);
  if(regulationButtonLabel)lv_label_set_text(regulationButtonLabel,simulationRunning?"Regelung AUS":"Regelung EIN");
- if(feedbackUntil && (int32_t)(millis()-feedbackUntil)>=0){
-  if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Bereit");
-  if(holidayFeedback)lv_label_set_text(holidayFeedback,"Bereit");
-  feedbackUntil=0;
- }
  if(touchFeedback&&feedbackUntil==0)lv_label_set_text(touchFeedback,burnerBlockReason().c_str());
  }
  if(activeTab==Mixer){
@@ -2492,6 +2579,11 @@ server.on("/api/mixer",HTTP_POST,[]{
  server.send(200,"application/json",mixerJson());
 });
 server.on("/api/sensors",HTTP_GET,[]{server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",sensorJson());});
+server.on("/api/health",HTTP_GET,[]{
+ server.sendHeader("Cache-Control","no-store");
+ String out=String("{\"version\":\"" HEATCONTROL_VERSION "\",\"git\":\"" HEATCONTROL_GIT_SHA "\",\"heapFree\":")+ESP.getFreeHeap()+",\"heapMin\":"+ESP.getMinFreeHeap()+",\"psramFree\":"+ESP.getFreePsram()+",\"lcdReady\":"+(lcdReady?"true":"false")+",\"page\":"+activeTab+"}";
+ server.send(200,"application/json",out);
+});
 server.on("/api/status",HTTP_GET,[]{server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",json());});
 server.on("/api/optimization",HTTP_GET,[]{server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",optimizationJson());});
 server.on("/api/events",HTTP_GET,[]{eventSendJson();});
@@ -2937,6 +3029,8 @@ testMinute=constrain(server.arg("minute").toInt(),0,1439);
 server.send(200,"application/json",programJson());
 });
 server.begin();
+Serial.printf("BOOT: HTTP gestartet | heap frei %lu\n",(unsigned long)ESP.getFreeHeap());
+maintainOTA();
 initDisplay();
 refreshDisplay();
 Serial.println("DISPLAY: setup complete");
@@ -2946,6 +3040,7 @@ pollSensors();
  pollCircuitSensors();
  applyPotiTemperatures();
 relayInit();
+Serial.printf("BOOT: Hauptschleife bereit | heap frei %lu\n",(unsigned long)ESP.getFreeHeap());
  // PCF8574 erst NACH Display und ADS1115 am gemeinsamen I2C-Bus suchen
 }
 void loop(){
@@ -3018,8 +3113,7 @@ uint32_t now=millis();
 lv_tick_inc(now-prevTick);
  prevTick=now;
 diagBegin();
-lv_timer_handler();
-lcdIdleTick();
+if(lcdReady){lv_timer_handler();lcdPageService();lcdIdleTick();}
 diagEnd("LVGL");
 diagBegin();
 touchCalService();

@@ -14,7 +14,7 @@ const data=[
  {t:now-3600,a:6,r:21,b:43,v:37,rl:30,burn:100,covered:3600,alo:5,ahi:7,rlo:20,rhi:22,blo:42,bhi:44,vlo:36,vhi:38,rllo:29,rlhi:31}
 ];
 let extensions={sensors:false,mixer:false};
-const status={version:'0.6.1',outside:5,room:21,boiler:42,flow:37,return:30,setpoint:40,simulationRunning:true,inputMode:1,pumpDemand:true,pumpReason:'Test',burnerSeconds:200,simulationSeconds:300,mixer:{mode:'Aus',direction:'STOPP',target:40,valid:true}};
+const status={version:'0.6.2',outside:5,room:21,boiler:42,flow:37,return:30,setpoint:40,simulationRunning:true,inputMode:1,pumpDemand:true,pumpReason:'Test',burnerSeconds:200,simulationSeconds:300,mixer:{mode:'Aus',direction:'STOPP',target:40,valid:true}};
 const ctx=vm.createContext({document:{getElementById:element,activeElement:null},fetch:async url=>({ok:true,json:async()=>url==='/api/status'?{...status,extensions}:url.startsWith('/api/history/status')?{extensions,storage:'RAM',samples:2,burnerStarts:1,burnerSeconds:200,pumpSeconds:240,oilRate:2,estimatedLiters:.1,writeErrors:0}:data}),console});
 vm.runInContext(src,ctx);
 const sync=(sensors,mixer)=>{extensions={sensors,mixer};vm.runInContext(`syncExtensions(${JSON.stringify(extensions)})`,ctx);};
