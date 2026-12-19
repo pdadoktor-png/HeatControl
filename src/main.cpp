@@ -5,7 +5,7 @@
 #ifndef HEATCONTROL_BUILD_NUMBER
 #define HEATCONTROL_BUILD_NUMBER "0"
 #endif
-#define HEATCONTROL_VERSION "0.6.0"
+#define HEATCONTROL_VERSION "0.6.1"
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <WebServer.h>
@@ -21,7 +21,7 @@
 #include "RoomSource.h"
 #include "CircuitControl.h"
 
-// HeatControl v0.6.0: Zusatzkreis-Messung, Vorschau, gemeinsame Bedienung und kompatible Historie.
+// HeatControl v0.6.1: optionale Zusatzkreis-Messung und Mischer-Vorschau.
 // Basis: v0.5.9, Simulation mit Niedervolt-Pruefstand-Automatik.
 // OTA nur im Heim-WLAN (STA), nie im offenen Test-Access-Point.
 #ifndef HEATCONTROL_OTA_PASSWORD
@@ -76,6 +76,10 @@ RoomSource roomSource;
 float outsideTemp=NAN, roomTemp=NAN, boilerTemp=NAN;
 float flowTemp=NAN, returnTemp=NAN;
 static MixerPreview mixer;
+static ExtensionConfig extensions;
+static String extensionJson(){
+ return String("{\"sensors\":")+(extensions.sensors()?"true":"false")+",\"mixer\":"+(extensions.mixer()?"true":"false")+"}";
+}
 float slope=1.2f, curveLevel=0.0f, targetRoom=21, hysteresis=5;
 uint16_t minBurnerOnSeconds=30, minBurnerOffSeconds=20;
 // Nur Testbetrieb
@@ -445,7 +449,7 @@ if(out){for(size_t i=0;i<historyCount;i++){HistorySample x=historyAt(i);
 }
 static String historyStatusJson(){
   return String("{\"simulationOnly\":true,\"storage\":\"")+(historyFS?"LittleFS":"RAM")+
-    "\",\"samples\":"+String(historyCount)+",\"intervalSeconds\":300,\"burnerStarts\":"+String(burnerStarts)+
+    "\",\"extensions\":"+extensionJson()+",\"samples\":"+String(historyCount)+",\"intervalSeconds\":300,\"burnerStarts\":"+String(burnerStarts)+
     ",\"burnerSeconds\":"+String(burnerSeconds)+",\"pumpSeconds\":"+String(pumpSeconds)+
     ",\"oilRate\":"+String(oilLitersPerHour,2)+",\"estimatedLiters\":"+String(burnerSeconds*oilLitersPerHour/3600.f,3)+
 ",\"annualWriteErrors\":"+String(annualErrors)+",\"writeErrors\":"+String(historyWriteErrors)+"}";
@@ -806,6 +810,7 @@ ads.setGain(GAIN_ONE);
 ads.setDataRate(RATE_ADS1115_128SPS);
 }
 void adsInitBus(){
+ circuitAdcReady=false;
   // NACH smartdisplay_init(): Bibliotheken koennen Wire zwischenzeitlich umkonfigurieren.
 Wire.end();
 delay(5);
@@ -819,7 +824,13 @@ if(adsReady){adsConfigure();
 else Serial.println("ADS1115: nicht erreichbar, nur Simulation");
 }
 static bool circuitPing(){Wire.beginTransmission(0x49);return Wire.endTransmission()==0;}
+static void clearCircuitReadings(){
+ circuitAdcReady=false;circuitFaultPrevious=255;
+ for(int i=3;i<5;i++){sensor[i]=SensorReading{};rawTemperature[i]=NAN;clearTempFilter(i);}
+ flowTemp=NAN;returnTemp=NAN;
+}
 static void pollCircuitSensors(){
+ if(!extensions.sensors())return;
  for(int i=3;i<5;i++){sensor[i]=SensorReading{};rawTemperature[i]=NAN;}
  if(!circuitPing()){circuitAdcReady=false;}
  else if(!circuitAdcReady){
@@ -893,16 +904,17 @@ bool applyPotiTemperatures(){
   outsideTemp = inputMode==0 ? virtualOutside : (sensor[0].valid ? sensor[0].temp : NAN);
   roomTemp = inputMode==0 ? virtualRoom : roomSource.selected(sensor[1].valid ? sensor[1].temp : NAN);
   boilerTemp = inputMode==0 ? virtualBoiler : (sensor[2].valid ? sensor[2].temp : NAN);
-  flowTemp=inputMode==1&&sensor[3].valid?sensor[3].temp:NAN;
-  returnTemp=inputMode==1&&sensor[4].valid?sensor[4].temp:NAN;
+  flowTemp=extensions.sensors()&&inputMode==1&&sensor[3].valid?sensor[3].temp:NAN;
+  returnTemp=extensions.sensors()&&inputMode==1&&sensor[4].valid?sensor[4].temp:NAN;
   // Der Raumfuehler ist fuer die witterungsgefuehrte Brennerfreigabe optional.
   return inputMode==0 || (sensor[0].valid && sensor[2].valid && isfinite(outsideTemp) && isfinite(boilerTemp));
 }
 String sensorJson(){
 String out="{\"connected\":"+String(adsReady?"true":"false")+",\"calibrated\":false,\"i2cErrors\":"+String(adsErrorCount)+",\"recoveries\":"+String(adsRecoveryCount)+",\"goodPolls\":"+String(adsGoodPolls);
-  out+=",\"circuitConnected\":"+String(circuitAdcReady?"true":"false");
+  out+=",\"circuitEnabled\":"+String(extensions.sensors()?"true":"false");
+  out+=",\"circuitConnected\":"+String(extensions.sensors()&&circuitAdcReady?"true":"false");
   out+=",\"channels\":[";
-  for(int i=0;i<5;i++){
+  for(int i=0;i<(extensions.sensors()?5:3);i++){
 if(i)out+=",";
 out+="{\"valid\":"+String(sensor[i].valid?"true":"false");
 out+=",\"volts\":"+(isfinite(sensor[i].volts)?String(sensor[i].volts,4):String("null"));
@@ -1155,7 +1167,7 @@ static float mixerTarget(){
  return isfinite(target)?fminf(target,mixer.maxTarget):NAN;
 }
 static bool mixerValid(){
- return !relayOtaInProgress && inputMode==1 && simulationRunning && pumpDemand &&
+ return extensions.mixer() && extensions.sensors() && !relayOtaInProgress && inputMode==1 && simulationRunning && pumpDemand &&
         sensor[0].valid && sensor[2].valid && isfinite(rawTemperature[2]) && rawTemperature[2]<75.f &&
         circuitAdcReady && sensor[3].valid && sensor[4].valid && isfinite(flowTemp) && isfinite(returnTemp);
 }
@@ -1166,7 +1178,20 @@ static const char* mixerDirectionName(){
  return mixer.direction==MixerDirection::Open?"AUF":mixer.direction==MixerDirection::Close?"ZU":"STOPP";
 }
 static void mixerStop(){mixer.setMode(MixerPreview::Mode::Off,millis());}
+// Shared LCD/Web configuration. Store both flags atomically in one NVS entry.
+// Mode remains Off after activating the feature or restarting the device.
+static bool applyExtensions(const ExtensionConfig &next){
+ if(next.flags()==extensions.flags())return true;
+ if(prefs.putUChar("extFlags",next.flags())!=sizeof(uint8_t))return false;
+ const bool sensorChanged=next.sensors()!=extensions.sensors();
+ mixerStop();
+ extensions=next;
+ if(sensorChanged)clearCircuitReadings();
+ eventLog("KONFIGURATION",String("Zusatzsensoren: ")+(extensions.sensors()?"EIN":"AUS")+", Mischer-Vorschau: "+(extensions.mixer()?"EIN":"AUS"));
+ return true;
+}
 static void mixerTick(){
+ if(!extensions.mixer()){if(mixer.mode!=MixerPreview::Mode::Off || mixer.direction!=MixerDirection::Stop)mixerStop();return;}
  mixer.tick(millis(),mixerValid(),mixerTarget(),flowTemp);
 }
 static void saveMixer(){
@@ -1174,7 +1199,7 @@ static void saveMixer(){
  prefs.putUInt("mixPulse",mixer.pulseMs);prefs.putUInt("mixPause",mixer.pauseMs);
 }
 static String mixerJson(){
- return String("{\"mode\":\"")+mixerModeName()+"\",\"direction\":\""+mixerDirectionName()+
+ return String("{\"enabled\":")+(extensions.mixer()?"true":"false")+",\"mode\":\""+mixerModeName()+"\",\"direction\":\""+mixerDirectionName()+
  "\",\"valid\":"+(mixerValid()?"true":"false")+",\"target\":"+jsonFloat(mixerTarget())+
  ",\"deadband\":"+String(mixer.deadband,1)+",\"maxTarget\":"+String(mixer.maxTarget,1)+
  ",\"pulseMs\":"+String(mixer.pulseMs)+",\"pauseMs\":"+String(mixer.pauseMs)+
@@ -1195,7 +1220,7 @@ String burnerBlockReason(){
 }
 String json() {
   String s="{\"version\":\"" HEATCONTROL_VERSION "\",\"build\":\"" HEATCONTROL_BUILD_NUMBER "\",\"git\":\"" HEATCONTROL_GIT_SHA "\",\"inputMode\":"+String(inputMode)+",\"potiReady\":"+String(inputMode==1 && sensor[0].valid && sensor[2].valid?"true":"false")+",\"outside\":"+jsonFloat(outsideTemp,1)+",\"room\":"+jsonFloat(roomTemp,1)+
-    ",\"boiler\":"+jsonFloat(boilerTemp,1)+",\"flow\":"+jsonFloat(flowTemp)+",\"return\":"+jsonFloat(returnTemp)+",\"deltaT\":"+jsonFloat(flowTemp-returnTemp)+",\"mixer\":"+mixerJson()+",\"setpoint\":"+jsonFloat(desiredBoiler(),1)+",\"curveTestOffset\":"+String(slopeTestActive?slopeTestOffset:0.f,1)+
+    ",\"extensions\":"+extensionJson()+",\"boiler\":"+jsonFloat(boilerTemp,1)+",\"flow\":"+jsonFloat(flowTemp)+",\"return\":"+jsonFloat(returnTemp)+",\"deltaT\":"+jsonFloat(flowTemp-returnTemp)+",\"mixer\":"+mixerJson()+",\"setpoint\":"+jsonFloat(desiredBoiler(),1)+",\"curveTestOffset\":"+String(slopeTestActive?slopeTestOffset:0.f,1)+
     ",\"slope\":"+String(slope,2)+",\"curveLevel\":"+String(curveLevel,1)+",\"targetRoom\":"+String(targetRoom,1)+
     ",\"scheduleEnabled\":"+String(scheduleEnabled?"true":"false")+
     ",\"holidayActive\":"+String(holidayActive?"true":"false")+
@@ -1244,7 +1269,11 @@ static lv_obj_t *boilerLine=nullptr,*targetLine=nullptr;
 enum ScreenPage { Overview, Curve, Schedule, Holiday, Mixer, Pump, Tank, Stats, Sensors, Events, Optimization, System, Menu, PageCount };
 static const char* pageNames[PageCount]={"Uebersicht","Heizkurve","Schaltuhr","Urlaub","Mischer","Pumpe","Oeltank","Statistik","Sensoren","Ereignisse","Optimierung","System","Menue"};
 static lv_obj_t *pages[PageCount]={},*pageTitle=nullptr,*pageInfo[PageCount]={};
-static lv_obj_t *temperatureTiles[6]={};
+static lv_obj_t *temperatureTiles[6]={},*temperatureCards[6]={};
+static lv_obj_t *menuButtons[PageCount]={};
+static lv_obj_t *extensionSensorsLabel=nullptr,*extensionMixerLabel=nullptr,*extensionStatusLabel=nullptr;
+static String extensionFeedback;
+static const int menuOrder[]={Overview,Curve,Mixer,Pump,Schedule,Holiday,Tank,Stats,Sensors,Events,Optimization,System};
 static uint8_t lcdSensorSelection=0;
 static String lcdOutputFeedback;
 
@@ -1306,7 +1335,9 @@ if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Auswahl / Einstellung ue
 if(holidayFeedback)lv_label_set_text(holidayFeedback,"Einstellung uebernommen");
 refreshDisplay();
 }
-static void selectTab(int index){if(index<0||index>=PageCount)return;activeTab=index;
+static void selectTab(int index){if(index<0||index>=PageCount)return;
+if(index==Mixer&&!extensions.mixer())index=System;
+activeTab=index;
 for(int i=0;i<PageCount;i++)if(pages[i])lv_obj_set_hidden(pages[i],i!=index);
 if(pageTitle)lv_label_set_text(pageTitle,pageNames[index]);
 }
@@ -1427,6 +1458,7 @@ static void adjustLevel(lv_event_t *e){
  prefs.putFloat("curveLevel",curveLevel);
 }
 static void lcdMixerCommand(lv_event_t *e){
+ if(!extensions.mixer())return;
  int cmd=(int)(intptr_t)lv_event_get_user_data(e);uint32_t now=millis();
  if(cmd==0)mixerStop();
  else if(cmd==1)mixer.setMode(MixerPreview::Mode::Auto,now);
@@ -1435,6 +1467,7 @@ static void lcdMixerCommand(lv_event_t *e){
  else mixer.manual(cmd==4?MixerDirection::Open:MixerDirection::Close,now,mixerValid());
 }
 static void lcdMixerSetting(lv_event_t *e){
+ if(!extensions.mixer())return;
  int cmd=(int)(intptr_t)lv_event_get_user_data(e),d=cmd>0?1:-1;
  mixer.stop(millis());
  if(abs(cmd)==1)mixer.deadband=constrain(mixer.deadband+d*0.5f,0.5f,5.f);
@@ -1454,13 +1487,22 @@ static void lcdPumpSetting(lv_event_t *e){
 }
 static void lcdSensorSetting(lv_event_t *e){
  int cmd=(int)(intptr_t)lv_event_get_user_data(e);
- if(!cmd){lcdSensorSelection=(lcdSensorSelection+1)%5;return;}
+ if(!cmd){lcdSensorSelection=(lcdSensorSelection+1)%(extensions.sensors()?5:3);return;}
  const int maximum[]={1800,900,120,120,120};
  uint8_t i=lcdSensorSelection;
+ if(i>=3&&!extensions.sensors())return;
  tempFilterSeconds[i]=constrain((int)tempFilterSeconds[i]+cmd*5,0,maximum[i]);
  clearTempFilter(i);prefs.putUInt((String("flt")+i).c_str(),tempFilterSeconds[i]);
 }
 
+static void lcdExtensionCommand(lv_event_t *e){
+ ExtensionConfig next=extensions;
+ const int choice=(int)(intptr_t)lv_event_get_user_data(e);
+ if(choice==0)next.setSensors(!next.sensors());
+ else if(!next.setMixer(!next.mixer())){extensionFeedback="Zuerst Zusatzsensoren aktivieren";refreshDisplay();return;}
+ extensionFeedback=applyExtensions(next)?"Konfiguration gespeichert":"Speichern fehlgeschlagen";
+ refreshDisplay();
+}
 static lv_obj_t* makeLabel(lv_obj_t *parent,const char *value,int x,int y){
 lv_obj_t *o=lv_label_create(parent);
   lv_label_set_text(o,value);
@@ -1478,7 +1520,7 @@ lv_obj_t *b=lv_btn_create(parent);
   lv_obj_set_style_text_font(b,&lv_font_montserrat_14,0);
   lv_obj_set_pos(b,x,y);
 lv_obj_add_event_cb(b,callback,LV_EVENT_CLICKED,(void*)arg);
-if(callback!=tabClick && callback!=lcdMixerCommand && callback!=lcdRegulationToggle && callback!=touchManualOutputs)lv_obj_add_event_cb(b,touchAck,LV_EVENT_CLICKED,nullptr);
+if(callback!=tabClick && callback!=lcdMixerCommand && callback!=lcdRegulationToggle && callback!=touchManualOutputs && callback!=lcdExtensionCommand)lv_obj_add_event_cb(b,touchAck,LV_EVENT_CLICKED,nullptr);
 lv_obj_t *l=lv_label_create(b);
   lv_label_set_text(l,label);
   lv_obj_center(l);
@@ -1736,6 +1778,7 @@ lv_obj_t *overview=pages[0];
 const char* tileNames[]={"Aussen","Raum","Kessel","Kessel-Soll","Vorlauf","Ruecklauf"};
 for(int i=0;i<6;i++){
  lv_obj_t *tile=lv_obj_create(overview);
+ temperatureCards[i]=tile;
  lv_obj_set_pos(tile,6+(i%3)*158,4+(i/3)*51);
  lv_obj_set_size(tile,152,47);lv_obj_set_style_pad_all(tile,0,0);
  lv_obj_set_style_bg_color(tile,lv_color_hex(0x20394d),0);
@@ -1782,9 +1825,8 @@ makeButton(holiday,"Temp -",188,152,110,adjustHolidayTemp,-1);
 makeButton(holiday,"Temp +",308,152,110,adjustHolidayTemp,1);
 holidayFeedback=makeLabel(holiday,"Bereit",8,201);
 lv_obj_t *menu=pages[Menu];
-const int menuOrder[]={Overview,Curve,Mixer,Pump,Schedule,Holiday,Tank,Stats,Sensors,Events,Optimization,System};
 for(int i=0;i<12;i++)
- makeButton(menu,pageNames[menuOrder[i]],5+(i%3)*158,8+(i/3)*49,151,tabClick,menuOrder[i]);
+ menuButtons[menuOrder[i]]=lv_obj_get_parent(makeButton(menu,pageNames[menuOrder[i]],5+(i%3)*158,8+(i/3)*49,151,tabClick,menuOrder[i]));
 lv_obj_t *mp=pages[Mixer];
 makeButton(mp,"Aus",5,93,110,lcdMixerCommand,0);
 makeButton(mp,"Auto-Vorschau",124,93,171,lcdMixerCommand,1);
@@ -1814,12 +1856,44 @@ makeButton(sys,"Licht -",6,92,113,lcdDisplaySetting,-1);
 makeButton(sys,"Licht +",124,92,113,lcdDisplaySetting,1);
 makeButton(sys,"Auszeit -",242,92,113,lcdDisplaySetting,-2);
 makeButton(sys,"Auszeit +",360,92,113,lcdDisplaySetting,2);
-makeButton(sys,"Touch kalibrieren",6,134,230,touchCalButton,0);
+makeButton(sys,"Touch kalibrieren",6,130,230,touchCalButton,0);
+extensionStatusLabel=makeLabel(sys,"",8,165);
+lv_obj_set_width(extensionStatusLabel,464);lv_label_set_long_mode(extensionStatusLabel,LV_LABEL_LONG_WRAP);
+extensionSensorsLabel=makeButton(sys,"Zusatzsensoren AUS",6,186,230,lcdExtensionCommand,0);
+extensionMixerLabel=makeButton(sys,"Mischer-Vorschau AUS",242,186,232,lcdExtensionCommand,1);
 selectTab(Overview);
 Serial.println("DISPLAY: LVGL objects created");
 }
+static void refreshExtensionLayout(){
+ static int previousFlags=-1;
+ if(previousFlags==(int)extensions.flags())return;
+ previousFlags=extensions.flags();
+ if(activeTab==Mixer&&!extensions.mixer())selectTab(System);
+ if(!extensions.sensors()&&lcdSensorSelection>=3)lcdSensorSelection=0;
+ int pos=0;
+ for(int i:menuOrder){
+  if(!menuButtons[i])continue;
+  const bool hide=i==Mixer&&!extensions.mixer();
+  lv_obj_set_hidden(menuButtons[i],hide);
+  if(!hide){lv_obj_set_pos(menuButtons[i],5+(pos%3)*158,8+(pos/3)*49);pos++;}
+ }
+ const bool expanded=extensions.sensors();
+ for(int i=0;i<6;i++){
+  if(!temperatureCards[i])continue;
+  lv_obj_set_hidden(temperatureCards[i],i>=4&&!expanded);
+  const int cols=expanded?3:2, width=expanded?152:231, step=expanded?158:237;
+  lv_obj_set_size(temperatureCards[i],width,47);
+  lv_obj_set_pos(temperatureCards[i],6+(i%cols)*step,4+(i/cols)*51);
+ }
+ if(extensionSensorsLabel)lv_label_set_text(extensionSensorsLabel,expanded?"Zusatzsensoren EIN":"Zusatzsensoren AUS");
+ if(extensionMixerLabel){
+  lv_label_set_text(extensionMixerLabel,extensions.mixer()?"Mischer-Vorschau EIN":"Mischer-Vorschau AUS");
+  lv_obj_set_style_bg_color(lv_obj_get_parent(extensionMixerLabel),lv_color_hex(expanded?0x285574:0x555555),0);
+ }
+}
 static void refreshDisplay(){
 if(!tempLabel)return;
+refreshExtensionLayout();
 char buffer[256];
 for(int i=0;i<16;i++){
   float a=-20.0f+i*3.0f;
@@ -1885,9 +1959,9 @@ lv_label_set_text(statsLabel,buffer);
   String val=isfinite(tileValues[i])?String(tileValues[i],1)+" °C":String("---");
   lv_label_set_text(temperatureTiles[i],val.c_str());
  }
- snprintf(buffer,sizeof(buffer),"%s | Regelung %s | Brenner %s\nPumpe %s | Mischer %s (Vorschau)",
+ snprintf(buffer,sizeof(buffer),"%s | Regelung %s | Brenner %s\nPumpe %s%s%s",
  manualMode?"Manuell":automatic?"Automatik":"Automatik aus",simulationRunning?"aktiv":"gesperrt",
- burnerDemand?"EIN":"AUS",pumpDemand?"EIN":"AUS",mixerDirectionName());
+ burnerDemand?"EIN":"AUS",pumpDemand?"EIN":"AUS",extensions.mixer()?" | Mischer-Vorschau ":"",extensions.mixer()?mixerDirectionName():"");
  lv_label_set_text(overviewInfo,buffer);
  if(regulationButtonLabel)lv_label_set_text(regulationButtonLabel,simulationRunning?"Regelung AUS":"Regelung EIN");
  if(feedbackUntil && (int32_t)(millis()-feedbackUntil)>=0){
@@ -1918,8 +1992,10 @@ lv_label_set_text(statsLabel,buffer);
  }
  if(activeTab==Sensors){
   const char* names[]={"Aussen","Raum-NTC","Kessel","Vorlauf","Ruecklauf"};
-  String t=String("ADS 0x48: ")+(adsReady?"OK":"fehlt")+" | 0x49: "+(circuitAdcReady?"OK":"fehlt")+"\nRohwert / Mittelwert | Mittelungszeit\n";
-  for(int i=0;i<5;i++){
+  String t=String("ADS 0x48: ")+(adsReady?"OK":"fehlt");
+  if(extensions.sensors())t+=String(" | 0x49: ")+(circuitAdcReady?"OK":"fehlt");
+  t+="\nRohwert / Mittelwert | Mittelungszeit\n";
+  for(int i=0;i<(extensions.sensors()?5:3);i++){
    t+=(i==lcdSensorSelection?"> ":"  ");t+=names[i];t+=": ";
    t+=sensor[i].valid?String(rawTemperature[i],1)+"/"+String(sensor[i].temp,1)+" C":String("ungueltig");
    t+=" | "+String(tempFilterSeconds[i])+" s\n";
@@ -1941,6 +2017,7 @@ lv_label_set_text(statsLabel,buffer);
  if(activeTab==System){
   snprintf(buffer,sizeof(buffer),"WLAN: %s\nIP: %s\nHelligkeit %u %% | Abschaltzeit %u s (0 = nie)\nVersion " HEATCONTROL_VERSION " | Git " HEATCONTROL_GIT_SHA,WiFi.status()==WL_CONNECTED?"verbunden":"nicht verbunden",WiFi.localIP().toString().c_str(),lcdBrightness,lcdTimeoutSec);
   lv_label_set_text(pageInfo[System],buffer);
+  if(extensionStatusLabel)lv_label_set_text(extensionStatusLabel,extensionFeedback.length()?extensionFeedback.c_str():"Hardwareerweiterungen");
  }
   if(schedInfo){
 Phase &p=phases[selectedDay][selectedPhase];
@@ -2163,6 +2240,7 @@ Serial.begin(115200);
  delay(300);
  Serial.println("HeatControl v" HEATCONTROL_VERSION " | Build " HEATCONTROL_BUILD_NUMBER " | Git " HEATCONTROL_GIT_SHA " – SIMULATION / RELAIS-PRUEFSTAND");
 prefs.begin("heatcontrol",false);
+extensions=ExtensionConfig::fromStored(prefs.getUChar("extFlags",0));
 mixer.deadband=constrain(prefs.getFloat("mixBand",1.f),0.5f,5.f);
 mixer.maxTarget=constrain(prefs.getFloat("mixMax",55.f),25.f,70.f);
 mixer.pulseMs=constrain((int)prefs.getUInt("mixPulse",2000),500,5000);
@@ -2368,9 +2446,32 @@ server.on("/raumquelle",HTTP_GET,[]{
   page.replace("IP_VALUE",roomSource.ip);
   server.send(200,"text/html; charset=utf-8",page);
 });
+server.on("/api/extensions",HTTP_GET,[]{
+ server.sendHeader("Cache-Control","no-store");
+ server.send(200,"application/json",extensionJson());
+});
+server.on("/api/extensions",HTTP_POST,[]{
+ const bool hasSensors=server.hasArg("sensors"),hasMixer=server.hasArg("mixer");
+ if(!hasSensors&&!hasMixer){server.send(400,"text/plain","Erweiterung fehlt");return;}
+ ExtensionConfig next=extensions;
+ for(const char* key:{"sensors","mixer"}){
+  if(server.hasArg(key)&&server.arg(key)!="0"&&server.arg(key)!="1"){
+   server.send(400,"text/plain","Nur 0 oder 1 zulaessig");return;
+  }
+ }
+ if(hasSensors)next.setSensors(server.arg("sensors")=="1");
+ if(hasMixer&&!next.setMixer(server.arg("mixer")=="1")){
+  server.send(409,"text/plain","Zuerst Zusatzsensoren aktivieren");return;
+ }
+ if(!applyExtensions(next)){server.send(500,"text/plain","Konfiguration konnte nicht gespeichert werden");return;}
+ refreshDisplay();
+ server.sendHeader("Cache-Control","no-store");
+ server.send(200,"application/json",extensionJson());
+});
 server.on("/api/mixer",HTTP_GET,[]{server.send(200,"application/json",mixerJson());});
 server.on("/api/mixer",HTTP_POST,[]{
  String cmd=server.arg("cmd");const uint32_t now=millis();
+ if(!extensions.mixer()&&cmd!="off"&&cmd!="stop"){server.send(409,"text/plain","Mischer-Vorschau im System deaktiviert");return;}
  if(cmd=="off")mixerStop();
  else if(cmd=="auto")mixer.setMode(MixerPreview::Mode::Auto,now);
  else if(cmd=="manual")mixer.setMode(MixerPreview::Mode::Manual,now);

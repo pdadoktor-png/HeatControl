@@ -12,6 +12,31 @@ inline float circuitTemperature(float volts, float beta=3950.f) {
     return std::isfinite(t) && t >= -20.f && t <= 110.f ? t : NAN;
 }
 
+// Einzelnes persistentes Bitfeld: Beim ersten Start beide Erweiterungen AUS.
+// Die Mischer-Vorschau darf nie ohne die Zusatzsensoren aktiviert sein.
+class ExtensionConfig {
+    uint8_t flags_=0;
+public:
+    bool sensors() const { return (flags_ & 1u)!=0; }
+    bool mixer() const { return (flags_ & 3u)==3u; }
+    uint8_t flags() const { return flags_; }
+    static ExtensionConfig fromStored(uint8_t flags) {
+        ExtensionConfig c;
+        c.flags_=(flags<=3 && (flags&1u))?flags:0;
+        return c;
+    }
+    void setSensors(bool enabled) {
+        if(enabled)flags_|=1u;
+        else flags_=0;
+    }
+    bool setMixer(bool enabled) {
+        if(enabled&&!sensors())return false;
+        if(enabled)flags_|=2u;
+        else flags_&=~2u;
+        return true;
+    }
+};
+
 // P2/P3 sind reserviert. Vorschau ist bewusst keine physische Ansteuerung.
 constexpr uint8_t MIXER_OPEN_MASK=0x04, MIXER_CLOSE_MASK=0x08;
 enum class MixerDirection : uint8_t { Stop, Open, Close };

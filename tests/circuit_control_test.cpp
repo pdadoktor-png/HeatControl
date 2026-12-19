@@ -2,6 +2,23 @@
 #include <cassert>
 #include <cmath>
 int main(){
+    ExtensionConfig ext;
+    assert(!ext.sensors() && !ext.mixer() && ext.flags()==0);
+    assert(!ext.setMixer(true));
+    ext.setSensors(true);
+    assert(ext.sensors() && !ext.mixer() && ext.flags()==1);
+    assert(ext.setMixer(true) && ext.mixer() && ext.flags()==3);
+    auto restored=ExtensionConfig::fromStored(ext.flags());
+    assert(restored.sensors() && restored.mixer());
+    ext.setMixer(false);
+    assert(ext.sensors() && !ext.mixer());
+    ext.setMixer(true);ext.setSensors(false);
+    assert(!ext.sensors() && !ext.mixer() && ext.flags()==0);
+    ext.setSensors(true);
+    assert(ext.sensors() && !ext.mixer()); // never automatically re-enable mixer
+    assert(!ExtensionConfig::fromStored(2).mixer());
+    assert(!ExtensionConfig::fromStored(255).sensors());
+
     assert(std::fabs(circuitTemperature(1.65f)-25.f)<0.02f);
     assert(std::isnan(circuitTemperature(0.f)));
     assert(std::isnan(circuitTemperature(3.3f)));
