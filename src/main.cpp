@@ -5,7 +5,7 @@
 #ifndef HEATCONTROL_BUILD_NUMBER
 #define HEATCONTROL_BUILD_NUMBER "0"
 #endif
-#define HEATCONTROL_VERSION "0.6.2"
+#define HEATCONTROL_VERSION "0.6.3"
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <WebServer.h>
@@ -16,12 +16,13 @@
 #include <math.h>
 #include <esp32_smartdisplay.h>
 #include <lvgl.h>
+#include "HeatControlLcdFont.h"
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
 #include "RoomSource.h"
 #include "CircuitControl.h"
 
-// HeatControl v0.6.2: speichersparender LCD-Seitenaufbau und Startdiagnose.
+// HeatControl v0.6.3: deutsche Sonderzeichen auf dem LCD.
 // Basis: v0.5.9, Simulation mit Niedervolt-Pruefstand-Automatik.
 // OTA nur im Heim-WLAN (STA), nie im offenen Test-Access-Point.
 #ifndef HEATCONTROL_OTA_PASSWORD
@@ -1213,10 +1214,10 @@ static String mixerJson(){
 }
 String burnerBlockReason(){
  if(!sensor[0].valid && !sensor[2].valid)return "Sensorfehler A0 und A2";
- if(!sensor[0].valid)return "Sensorfehler A0 (Aussen)";
+ if(!sensor[0].valid)return "Sensorfehler A0 (Außen)";
  if(!sensor[2].valid)return "Sensorfehler A2 (Kessel)";
  if(!isfinite(boilerTemp) || boilerTemp>=75.0f || (inputMode==1 && (!isfinite(rawTemperature[2]) || rawTemperature[2]>=75.0f)))return "Kesselgrenze 75 C";
- if(manualMode && sensorFaultLatched)return "Handfreigabe nach Stoerung erforderlich";
+ if(manualMode && sensorFaultLatched)return "Manuelle Freigabe nach Störung erforderlich";
  if(!simulationRunning)return "Regelung gesperrt";
  if(!manualMode && !automatic)return "Automatik ausgeschaltet";
  if(!manualMode && !clockValid && (scheduleEnabled || holidayEnabled))return "Uhrzeit fehlt";
@@ -1273,7 +1274,7 @@ static lv_obj_t *statusLabel=nullptr,*tempLabel=nullptr,*curveLabel=nullptr,*mod
 static lv_obj_t *curveLine=nullptr,*marker=nullptr,*graphLabel=nullptr;
 static lv_obj_t *boilerLine=nullptr,*targetLine=nullptr;
 enum ScreenPage { Overview, Curve, Schedule, Holiday, Mixer, Pump, Tank, Stats, Sensors, Events, Optimization, System, Menu, PageCount };
-static const char* pageNames[PageCount]={"Uebersicht","Heizkurve","Schaltuhr","Urlaub","Mischer","Pumpe","Oeltank","Statistik","Sensoren","Ereignisse","Optimierung","System","Menue"};
+static const char* pageNames[PageCount]={"Übersicht","Heizkurve","Schaltuhr","Urlaub","Mischer","Pumpe","Öltank","Statistik","Sensoren","Ereignisse","Optimierung","System","Menü"};
 static lv_obj_t *pages[PageCount]={},*pageTitle=nullptr,*pageInfo[PageCount]={};
 static lv_obj_t *temperatureTiles[6]={},*temperatureCards[6]={};
 static lv_obj_t *menuButtons[PageCount]={};
@@ -1330,19 +1331,19 @@ static void touchManualMode(lv_event_t *e){
  setVirtualBurner(false);pumpDemand=false;refreshDisplay();
 }
 static void touchManualOutputs(lv_event_t *e){
- if(!manualMode){lcdOutputFeedback="Zuerst manuelle Steuerung waehlen";refreshDisplay();return;}
+ if(!manualMode){lcdOutputFeedback="Zuerst manuelle Steuerung wählen";refreshDisplay();return;}
  intptr_t action=(intptr_t)lv_event_get_user_data(e);
  if(!setManualRequests(action==1,action==1||action==2)){lcdOutputFeedback="Brenneranforderung gesperrt";eventLog("BEDIENUNG","Brenneranforderung abgelehnt");refreshDisplay();return;}
- lcdOutputFeedback="Anforderung uebernommen";
+ lcdOutputFeedback="Anforderung übernommen";
  eventLog("BEDIENUNG",String("Touch: Brenner ")+(manualBurner?"EIN":"AUS")+", Pumpe "+(manualPump?"EIN":"AUS"));
  refreshDisplay();
 }
 static void touchAck(lv_event_t *) {
 evaluateProgram();
 feedbackUntil=millis()+2500;
-if(touchFeedback)lv_label_set_text(touchFeedback,"Eingabe uebernommen");
-if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Auswahl / Einstellung uebernommen");
-if(holidayFeedback)lv_label_set_text(holidayFeedback,"Einstellung uebernommen");
+if(touchFeedback)lv_label_set_text(touchFeedback,"Eingabe übernommen");
+if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Auswahl / Einstellung übernommen");
+if(holidayFeedback)lv_label_set_text(holidayFeedback,"Einstellung übernommen");
 refreshDisplay();
 }
 static void selectTab(int index){
@@ -1393,7 +1394,7 @@ return;
     }
 initializeHolidayDates();
     if(holidayEnd<=holidayStart){
-if(holidayFeedback)lv_label_set_text(holidayFeedback,"Zeitraum ungueltig");
+if(holidayFeedback)lv_label_set_text(holidayFeedback,"Zeitraum ungültig");
 feedbackUntil=millis()+6000;
 return;
     }
@@ -1517,7 +1518,7 @@ lv_obj_t *o=lv_label_create(parent);
   lv_obj_set_pos(o,x,y);
 lv_obj_set_style_text_color(o,lv_color_hex(0xFFFFFF),0);
 lv_obj_set_style_text_opa(o,LV_OPA_COVER,0);
-lv_obj_set_style_text_font(o,&lv_font_montserrat_14,0);
+lv_obj_set_style_text_font(o,heatcontrol_lcd_font::font(),0);
 return o;
 }
 static lv_obj_t* makeButton(lv_obj_t *parent,const char *label,int x,int y,int w,
@@ -1525,12 +1526,13 @@ static lv_obj_t* makeButton(lv_obj_t *parent,const char *label,int x,int y,int w
 lv_obj_t *b=lv_btn_create(parent);
   lv_obj_set_size(b,w,32);
   lv_obj_set_style_bg_color(b,lv_color_hex(0x285574),0);
-  lv_obj_set_style_text_font(b,&lv_font_montserrat_14,0);
+  lv_obj_set_style_text_font(b,heatcontrol_lcd_font::font(),0);
   lv_obj_set_pos(b,x,y);
 lv_obj_add_event_cb(b,callback,LV_EVENT_CLICKED,(void*)arg);
 if(callback!=tabClick && callback!=lcdMixerCommand && callback!=lcdRegulationToggle && callback!=touchManualOutputs && callback!=lcdExtensionCommand)lv_obj_add_event_cb(b,touchAck,LV_EVENT_CLICKED,nullptr);
 lv_obj_t *l=lv_label_create(b);
   lv_label_set_text(l,label);
+  lv_obj_set_style_text_font(l,heatcontrol_lcd_font::font(),0);
   lv_obj_center(l);
   return l;
 }
@@ -1642,11 +1644,12 @@ lv_obj_set_style_border_width(touchCalOverlay,0,0);
 lv_obj_set_style_radius(touchCalOverlay,0,0);
 lv_obj_set_scrollable(touchCalOverlay,false);
 touchCalText=lv_label_create(touchCalOverlay);
+lv_obj_set_style_text_font(touchCalText,heatcontrol_lcd_font::font(),0);
 lv_obj_set_style_text_color(touchCalText,lv_color_white(),0);
 lv_obj_align(touchCalText,LV_ALIGN_BOTTOM_MID,0,-10);
 touchCalCross=lv_label_create(touchCalOverlay);
 lv_label_set_text(touchCalCross,"+");
-lv_obj_set_style_text_font(touchCalCross,&lv_font_montserrat_14,0);
+lv_obj_set_style_text_font(touchCalCross,heatcontrol_lcd_font::font(),0);
 lv_obj_set_style_text_color(touchCalCross,lv_color_hex(0x00FF99),0);
   }
 lv_obj_set_hidden(touchCalOverlay,false);
@@ -1772,7 +1775,7 @@ makeButton(root,"Hyst +",399,184,76,adjustHysteresis,1);
  }
  case Overview: {
 lv_obj_t *overview=pages[0];
-const char* tileNames[]={"Aussen","Raum","Kessel","Kessel-Soll","Vorlauf","Ruecklauf"};
+const char* tileNames[]={"Außen","Raum","Kessel","Kessel-Soll","Vorlauf","Rücklauf"};
 for(int i=0;i<6;i++){
  lv_obj_t *tile=lv_obj_create(overview);
  temperatureCards[i]=tile;
@@ -1864,7 +1867,7 @@ makeButton(pp,"Beide AUS",323,184,151,touchManualOutputs,0);
  }
  case Sensors: {
 lv_obj_t *sp=pages[Sensors];
-makeButton(sp,"Sensor waehlen",6,165,155,lcdSensorSetting,0);
+makeButton(sp,"Sensor wählen",6,165,155,lcdSensorSetting,0);
 makeButton(sp,"Mittelung -5 s",165,165,150,lcdSensorSetting,-1);
 makeButton(sp,"Mittelung +5 s",324,165,150,lcdSensorSetting,1);
  break;
@@ -1909,6 +1912,14 @@ Serial.println("DISPLAY: smartdisplay_init begin");
 smartdisplay_init();
 Serial.println("DISPLAY: smartdisplay_init done");
 printDisplayMemory("nach Treiber");
+bool germanGlyphsOk=true;
+const uint32_t germanCodepoints[]={0xC4u,0xD6u,0xDCu,0xDFu,0xE4u,0xF6u,0xFCu,0x1E9Eu,0x2013u,0x2014u,0x2026u};
+for (uint32_t cp : germanCodepoints) {
+ lv_font_glyph_dsc_t glyph{};
+ if(!lv_font_get_glyph_dsc(heatcontrol_lcd_font::font(),&glyph,cp,0)||glyph.is_placeholder)
+  germanGlyphsOk=false;
+}
+Serial.printf("DISPLAY: Zeichensatz Deutsch %s\n",germanGlyphsOk?"OK":"FEHLER");
 lcdLastTouchMs=millis();lcdApplyBrightness();
 touchCalInstall();
 lv_obj_t *screen=lv_scr_act();
@@ -1917,7 +1928,7 @@ lv_obj_set_style_text_color(screen,lv_color_hex(0xFFFFFF),0);
 // Globaler Fussbereich, auf allen vier LCD-Tabs sichtbar.
 lv_obj_t *brand=lv_label_create(screen);
 lv_label_set_text(brand,"HeatControl by HK 2026 | v" HEATCONTROL_VERSION " | Git " HEATCONTROL_GIT_SHA);
-lv_obj_set_style_text_font(brand,&lv_font_montserrat_14,0);
+lv_obj_set_style_text_font(brand,heatcontrol_lcd_font::font(),0);
 lv_obj_set_style_text_color(brand,lv_color_hex(0xC9D8E8),0);
 lv_obj_set_style_bg_color(brand,lv_color_hex(0x142434),0);
 lv_obj_set_style_bg_opa(brand,LV_OPA_COVER,0);
@@ -1925,9 +1936,9 @@ lv_obj_set_style_pad_left(brand,6,0);
 lv_obj_set_style_pad_right(brand,6,0);
 lv_obj_set_pos(brand,0,252);
 lv_obj_set_size(brand,480,20);
-makeButton(screen,"Menue",4,0,88,tabClick,Menu);
+makeButton(screen,"Menü",4,0,88,tabClick,Menu);
 pageTitle=makeLabel(screen,pageNames[Overview],106,8);
-makeButton(screen,"Uebersicht",360,0,116,tabClick,Overview);
+makeButton(screen,"Übersicht",360,0,116,tabClick,Overview);
 lcdPageRoot=lv_obj_create(screen);
 lv_obj_set_pos(lcdPageRoot,0,32);
 lv_obj_set_size(lcdPageRoot,480,220);
@@ -1940,7 +1951,7 @@ lv_obj_set_scrollbar_mode(lcdPageRoot,LV_SCROLLBAR_MODE_OFF);
 lv_obj_set_scrollable(lcdPageRoot,false);
 lv_obj_set_style_text_color(lcdPageRoot,lv_color_hex(0xFFFFFF),0);
 lv_obj_set_style_text_opa(lcdPageRoot,LV_OPA_COVER,0);
-lv_obj_set_style_text_font(lcdPageRoot,&lv_font_montserrat_14,0);
+lv_obj_set_style_text_font(lcdPageRoot,heatcontrol_lcd_font::font(),0);
 lcdReady=true;
 selectTab(Overview);
 lcdPageService();
@@ -2024,7 +2035,7 @@ if(isfinite(visibleTemp[1])) snprintf(rText,sizeof(rText),"%.1f C",visibleTemp[1
 if(isfinite(visibleTemp[2])) snprintf(bText,sizeof(bText),"%.1f C",visibleTemp[2]); else snprintf(bText,sizeof(bText),"--- C");
 if(setpointValid) snprintf(sText,sizeof(sText),"%.1f C",setpoint); else snprintf(sText,sizeof(sText),"--- C");
 if(activeTab==Curve&&graphLabel&&tempLabel&&curveLabel&&statusLabel&&modeLabel){
-snprintf(buffer,sizeof(buffer),"Aussen %s  ->  Soll %s",aText,sText);
+snprintf(buffer,sizeof(buffer),"Außen %s  ->  Soll %s",aText,sText);
 lv_label_set_text(graphLabel,buffer);
 snprintf(buffer,sizeof(buffer),"Raum %s    Kessel IST %s",rText,bText);
 lv_label_set_text(tempLabel,buffer);
@@ -2059,18 +2070,18 @@ if(statsLabel)lv_label_set_text(statsLabel,buffer);
  if(touchFeedback&&feedbackUntil==0)lv_label_set_text(touchFeedback,burnerBlockReason().c_str());
  }
  if(activeTab==Mixer){
-  snprintf(buffer,sizeof(buffer),"%s | %s | Ausgaenge GESPERRT\nVorlauf %s / Soll %s | Ruecklauf %s\nBand %.1f K | Max %.0f °C | Impuls %.1f s | Pause %lu s\n%s",mixerModeName(),mixerDirectionName(),jsonFloat(flowTemp).c_str(),jsonFloat(mixerTarget()).c_str(),jsonFloat(returnTemp).c_str(),mixer.deadband,mixer.maxTarget,mixer.pulseMs/1000.f,(unsigned long)(mixer.pauseMs/1000),mixerValid()?"Vorschau bereit":"Vorschau: Sensoren/Pumpe/Regelung nicht bereit");
+  snprintf(buffer,sizeof(buffer),"%s | %s | Ausgänge GESPERRT\nVorlauf %s / Soll %s | Rücklauf %s\nBand %.1f K | Max %.0f °C | Impuls %.1f s | Pause %lu s\n%s",mixerModeName(),mixerDirectionName(),jsonFloat(flowTemp).c_str(),jsonFloat(mixerTarget()).c_str(),jsonFloat(returnTemp).c_str(),mixer.deadband,mixer.maxTarget,mixer.pulseMs/1000.f,(unsigned long)(mixer.pauseMs/1000),mixerValid()?"Vorschau bereit":"Vorschau: Sensoren/Pumpe/Regelung nicht bereit");
   lv_label_set_text(pageInfo[Mixer],buffer);
  }
  if(activeTab==Pump){
-  snprintf(buffer,sizeof(buffer),"Pumpe %s | %s\nModus: %s | Nachlauf %lu / %u s\nSommergrenze %.1f °C | Frostgrenze %.1f °C\nAusgaenge: %s | Brenneranforderung %s",pumpDemand?"EIN":"AUS",pumpReason(),pumpMode==0?"Automatik":pumpMode==1?"Dauer-EIN":"Dauer-AUS",(unsigned long)pumpOverrunRemaining(),pumpOverrunSeconds,summerCutoffC,frostThresholdC,manualMode?"manuell":"Automatik",burnerDemand?"EIN":"AUS");
+  snprintf(buffer,sizeof(buffer),"Pumpe %s | %s\nModus: %s | Nachlauf %lu / %u s\nSommergrenze %.1f °C | Frostgrenze %.1f °C\nAusgänge: %s | Brenneranforderung %s",pumpDemand?"EIN":"AUS",pumpReason(),pumpMode==0?"Automatik":pumpMode==1?"Dauer-EIN":"Dauer-AUS",(unsigned long)pumpOverrunRemaining(),pumpOverrunSeconds,summerCutoffC,frostThresholdC,manualMode?"manuell":"Automatik",burnerDemand?"EIN":"AUS");
   String pumpStatus=String(buffer);
   if(lcdOutputFeedback.length())pumpStatus+="\n"+lcdOutputFeedback;
   lv_label_set_text(pageInfo[Pump],pumpStatus.c_str());
  }
  if(activeTab==Tank){
   String t=tankLevelKnown?String(tankLiters,0)+" / "+String(TANK_CAPACITY_L,0)+" L":String("Bestand unbekannt");
-  snprintf(buffer,sizeof(buffer),"Tank: %s\nVerbrauch seit Bestandserfassung: %.1f L (Schaetzung)\nLetzte Lieferung: %.0f L | Lieferungen: %lu\nOeldurchsatz %.1f L/h\nBuchungen und Verlauf im Webinterface",t.c_str(),tankEstimatedConsumed,tankLastDeliveryL,(unsigned long)tankDeliveryCount,oilLitersPerHour);
+  snprintf(buffer,sizeof(buffer),"Tank: %s\nVerbrauch seit Bestandserfassung: %.1f L (Schätzung)\nLetzte Lieferung: %.0f L | Lieferungen: %lu\nÖldurchsatz %.1f L/h\nBuchungen und Verlauf im Webinterface",t.c_str(),tankEstimatedConsumed,tankLastDeliveryL,(unsigned long)tankDeliveryCount,oilLitersPerHour);
   lv_label_set_text(pageInfo[Tank],buffer);
  }
  if(activeTab==Stats){
@@ -2078,13 +2089,13 @@ if(statsLabel)lv_label_set_text(statsLabel,buffer);
   lv_label_set_text(pageInfo[Stats],buffer);
  }
  if(activeTab==Sensors){
-  const char* names[]={"Aussen","Raum-NTC","Kessel","Vorlauf","Ruecklauf"};
+  const char* names[]={"Außen","Raum-NTC","Kessel","Vorlauf","Rücklauf"};
   String t=String("ADS 0x48: ")+(adsReady?"OK":"fehlt");
   if(extensions.sensors())t+=String(" | 0x49: ")+(circuitAdcReady?"OK":"fehlt");
   t+="\nRohwert / Mittelwert | Mittelungszeit\n";
   for(int i=0;i<(extensions.sensors()?5:3);i++){
    t+=(i==lcdSensorSelection?"> ":"  ");t+=names[i];t+=": ";
-   t+=sensor[i].valid?String(rawTemperature[i],1)+"/"+String(sensor[i].temp,1)+" C":String("ungueltig");
+   t+=sensor[i].valid?String(rawTemperature[i],1)+"/"+String(sensor[i].temp,1)+" C":String("ungültig");
    t+=" | "+String(tempFilterSeconds[i])+" s\n";
   }
   lv_label_set_text(pageInfo[Sensors],t.c_str());
@@ -2125,7 +2136,7 @@ if(holidayEnd>=1700000000LL){time_t t=(time_t)holidayEnd;
     localtime_r(&t,&local);
     strftime(to,sizeof(to),"%d.%m.%y %H:%M",&local);
     }
-    snprintf(buffer,sizeof(buffer),"URLAUB %s / %s   %.1f C\nBeginn: %s\nRueckkehr: %s\nNTP: %s  (Tasten: +/- 1 Tag)",
+    snprintf(buffer,sizeof(buffer),"URLAUB %s / %s   %.1f C\nBeginn: %s\nRückkehr: %s\nNTP: %s  (Tasten: +/- 1 Tag)",
 holidayEnabled?"EIN":"AUS",holidayActive?"AKTIV":"INAKTIV",holidayRoom,from,to,realClockAvailable()?"OK":"FEHLT");
 lv_label_set_text(holidayInfo,buffer);
   }
