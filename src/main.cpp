@@ -1246,6 +1246,7 @@ static const char* pageNames[PageCount]={"Uebersicht","Heizkurve","Schaltuhr","U
 static lv_obj_t *pages[PageCount]={},*pageTitle=nullptr,*pageInfo[PageCount]={};
 static lv_obj_t *temperatureTiles[6]={};
 static uint8_t lcdSensorSelection=0;
+static String lcdOutputFeedback;
 
 static int activeTab=0;
 static lv_obj_t *schedInfo=nullptr,*holidayInfo=nullptr,*overviewInfo=nullptr,*touchFeedback=nullptr;
@@ -1254,11 +1255,12 @@ static uint32_t feedbackUntil=0;
 static void refreshDisplay();
 static void setOperatingMode(bool hand){
  manualMode=hand;automatic=!hand;manualBurner=false;manualPump=false;
- setVirtualBurner(false);pumpDemand=false;
+ setVirtualBurner(false);pumpDemand=false;relayUpdate();
 }
 static bool setManualRequests(bool burner,bool pump){
  if(!manualMode)return false;
  const bool ok=inputMode==1&&sensor[0].valid&&sensor[2].valid&&isfinite(boilerTemp)&&boilerTemp<75.f&&isfinite(rawTemperature[2])&&rawTemperature[2]<75.f&&simulationRunning;
+ if(burner&&!ok){manualBurner=false;manualPump=false;return false;}
  manualBurner=burner&&ok;manualPump=pump||manualBurner;
  if(manualBurner&&sensorFaultLatched){sensorFaultLatched=false;eventLog("STOERUNG","Manuelle Brenneranforderung nach gueltigen Sensorwerten erneut freigegeben");}
  return !burner||manualBurner;
@@ -1284,14 +1286,15 @@ static void lcdRegulationToggle(lv_event_t *){
 }
 static void touchManualMode(lv_event_t *e){
  bool hand=(intptr_t)lv_event_get_user_data(e)==1;
- setOperatingMode(hand);
+ setOperatingMode(hand);lcdOutputFeedback="";
  eventLog("BETRIEB",hand?"Touch: Manuelle Steuerung":"Touch: Automatikbetrieb");
  setVirtualBurner(false);pumpDemand=false;refreshDisplay();
 }
 static void touchManualOutputs(lv_event_t *e){
- if(!manualMode){eventLog("BEDIENUNG","Manuelle Steuerung nicht aktiv");return;}
+ if(!manualMode){lcdOutputFeedback="Zuerst manuelle Steuerung waehlen";refreshDisplay();return;}
  intptr_t action=(intptr_t)lv_event_get_user_data(e);
- if(!setManualRequests(action==1,action==1||action==2)){eventLog("BEDIENUNG","Brenneranforderung abgelehnt");return;}
+ if(!setManualRequests(action==1,action==1||action==2)){lcdOutputFeedback="Brenneranforderung gesperrt";eventLog("BEDIENUNG","Brenneranforderung abgelehnt");refreshDisplay();return;}
+ lcdOutputFeedback="Anforderung uebernommen";
  eventLog("BEDIENUNG",String("Touch: Brenner ")+(manualBurner?"EIN":"AUS")+", Pumpe "+(manualPump?"EIN":"AUS"));
  refreshDisplay();
 }
@@ -1799,7 +1802,7 @@ makeButton(pp,"Sommer -",6,132,113,lcdPumpSetting,-3);
 makeButton(pp,"Sommer +",124,132,113,lcdPumpSetting,3);
 makeButton(pp,"Frost -",242,132,113,lcdPumpSetting,-4);
 makeButton(pp,"Frost +",360,132,113,lcdPumpSetting,4);
-makeButton(pp,"Brenner+Pumpe EIN",6,170,230,touchManualOutputs,1);
+makeButton(pp,"Brenner + Pumpe EIN",6,170,230,touchManualOutputs,1);
 makeButton(pp,"Nur Pumpe EIN",242,170,232,touchManualOutputs,2);
 makeButton(pp,"Beide AUS",6,208,230,touchManualOutputs,0);
 lv_obj_t *sp=pages[Sensors];
@@ -1900,7 +1903,9 @@ lv_label_set_text(statsLabel,buffer);
  }
  if(activeTab==Pump){
   snprintf(buffer,sizeof(buffer),"Pumpe %s | %s\nModus: %s | Nachlauf %lu / %u s\nSommergrenze %.1f °C | Frostgrenze %.1f °C\nAusgaenge: %s | Brenneranforderung %s",pumpDemand?"EIN":"AUS",pumpReason(),pumpMode==0?"Automatik":pumpMode==1?"Dauer-EIN":"Dauer-AUS",(unsigned long)pumpOverrunRemaining(),pumpOverrunSeconds,summerCutoffC,frostThresholdC,manualMode?"manuell":"Automatik",burnerDemand?"EIN":"AUS");
-  lv_label_set_text(pageInfo[Pump],buffer);
+  String pumpStatus=String(buffer);
+  if(lcdOutputFeedback.length())pumpStatus+="\n"+lcdOutputFeedback;
+  lv_label_set_text(pageInfo[Pump],pumpStatus.c_str());
  }
  if(activeTab==Tank){
   String t=tankLevelKnown?String(tankLiters,0)+" / "+String(TANK_CAPACITY_L,0)+" L":String("Bestand unbekannt");
