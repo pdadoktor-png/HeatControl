@@ -5,22 +5,33 @@
 // Statisches Web-Dashboard. Unveraendert aus main.cpp ausgelagert.
 const char PAGE[] PROGMEM = R"HTML(<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HeatControl</title><style>
 body{font:16px system-ui;background:#111b26;color:#e7eef7;max-width:820px;margin:15px auto;padding:0 12px}section{background:#203247;border-radius:12px;padding:15px;margin:10px 0}input{font-size:16px;max-width:100%;box-sizing:border-box;padding:7px;background:#f8fbff;color:#111}input[type=checkbox]{width:auto}input[type=time]{width:120px}input[type=number]{width:90px}button{padding:10px;background:#e7a94c;border:0;border-radius:8px;font-size:15px;margin:3px;cursor:pointer}nav button{background:#35516b;color:white}nav button.sel{background:#e7a94c;color:#111}.tab{display:none}.tab.sel{display:block}.phase{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid #456}label{display:inline-block;margin:5px 8px 5px 0}small{color:#b6c4d3}.warn{color:#ffbe7a}a,a:visited{color:#8cddff;text-decoration:underline;text-underline-offset:3px}a:hover,a:focus{color:#ffffff;text-decoration-thickness:2px}
-.sensor-table-wrap{overflow-x:auto;margin-top:12px}.sensor-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}.sensor-table th,.sensor-table td{padding:10px 12px;border-bottom:1px solid #496079;text-align:right}.sensor-table thead th{color:#c8d8e9;background:#17293b;font-size:14px}.sensor-table th:first-child,.sensor-table td:first-child{text-align:left}.sensor-table tbody tr:nth-child(even){background:#253b52}.sensor-summary{line-height:1.6}</style><h2>HeatControl by HK 2026 <small><span id="firmwareBuild">Version 0.5.9.2 | Build wird geladen ...</span></small></h2><p class="warn">Entwicklungsstand: Relaisausgänge nur für getrennten Niedervolt-Testaufbau freigegeben.</p>
-<nav><button onclick="tab('overview')">Übersicht</button><button onclick="tab('curve')">Heizkurve</button><button onclick="tab('pump')">Pumpe</button><button onclick="tab('tank')">Öltank</button><button onclick="tab('stats')">Statistik</button><button onclick="tab('slope');loadSlopeTest()">Steilheit ermitteln</button><button onclick="tab('opt');loadOptimization()">Optimierung</button><button onclick="tab('events');loadEvents()">Ereignisse</button><button onclick="tab('sensors');loadSensorFilters()">Sensoren</button><button onclick="tab('schedule')">Schaltuhr</button><button onclick="tab('holiday')">Urlaub</button><button onclick="tab('display');loadDisplaySettings()">LCD</button></nav>
+.sensor-table-wrap{overflow-x:auto;margin-top:12px}.sensor-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}.sensor-table th,.sensor-table td{padding:10px 12px;border-bottom:1px solid #496079;text-align:right}.sensor-table thead th{color:#c8d8e9;background:#17293b;font-size:14px}.sensor-table th:first-child,.sensor-table td:first-child{text-align:left}.sensor-table tbody tr:nth-child(even){background:#253b52}.sensor-summary{line-height:1.6}.temperature-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:12px 0}.temperature-card{background:#20394d;border-radius:8px;padding:12px}.temperature-card span{display:block;color:#b6c4d3;font-size:13px}.temperature-card strong{font-size:23px;font-variant-numeric:tabular-nums}</style><h2>HeatControl by HK 2026 <small><span id="firmwareBuild">Version 0.6.0 | Build wird geladen ...</span></small></h2><p class="warn">Entwicklungsstand: Relaisausgänge nur für getrennten Niedervolt-Testaufbau freigegeben.</p>
+<nav><button onclick="tab('overview')">Übersicht</button><button onclick="tab('curve')">Heizkurve</button><button onclick="tab('mixer');loadMixerSettings()">Mischer</button><button onclick="tab('pump')">Pumpe</button><button onclick="tab('tank')">Öltank</button><button onclick="tab('stats')">Statistik</button><button onclick="tab('slope');loadSlopeTest()">Steilheit ermitteln</button><button onclick="tab('opt');loadOptimization()">Optimierung</button><button onclick="tab('events');loadEvents()">Ereignisse</button><button onclick="tab('sensors');loadSensorFilters()">Sensoren</button><button onclick="tab('schedule')">Schaltuhr</button><button onclick="tab('holiday')">Urlaub</button><button onclick="tab('display');loadDisplaySettings()">System</button></nav>
 
 <section id="display" class="tab"><h3>LCD – Helligkeit und Abschaltung</h3>
 <p><label>Helligkeit <input id="lcdBrightness" type="range" min="10" max="100" step="5" value="80" oninput="$('lcdBrightnessValue').textContent=this.value+' %'"></label> <strong id="lcdBrightnessValue">80 %</strong></p>
 <p><label>Abschaltung nach <select id="lcdTimeout"><option value="0">Nie</option><option value="15">15 Sekunden</option><option value="30">30 Sekunden</option><option value="60">1 Minute</option><option value="120" selected>2 Minuten</option><option value="300">5 Minuten</option><option value="600">10 Minuten</option><option value="900">15 Minuten</option><option value="1800">30 Minuten</option><option value="3600">60 Minuten</option></select></label></p>
 <button onclick="saveDisplaySettings()">LCD-Einstellungen speichern</button><p id="lcdSettingsStatus">Noch nicht geladen</p>
 <p><small>Nach der eingestellten Zeit ohne Berührung wird nur die LCD-Hintergrundbeleuchtung ausgeschaltet. Die nächste Berührung weckt den Bildschirm, ohne eine Schaltfläche auszulösen. Regelung, WLAN und Aufzeichnung laufen weiter. Die Einstellungen bleiben nach einem Neustart erhalten.</small></p></section>
-<section id="overview" class="tab sel"><h3>Aktueller Zustand</h3><div style="padding:12px;background:#15283b;border-radius:9px;margin:8px 0"><strong id="regulationStatus">Regelung: Status wird geladen ...</strong><p><button id="simButton" onclick="heatControlSimCommand()">Regelung starten / stoppen</button></p><small>Nur bei sicher getrennten Relaisausgaengen testen. Start kann bei Sensorfehlern oder fehlender Uhrzeit abgelehnt werden.</small></div><div id="state">Lade ...</div><div id="scheduleState" style="padding:8px 0">Schaltuhr: Lade ...</div><h4>Betriebsart und manuelle Steuerung</h4><div id="manualState">Lade ...</div><button onclick="setManualMode('manual')">Handbetrieb aktivieren</button><button onclick="setManualMode('auto')">Automatikbetrieb aktivieren</button><p><button onclick="setManualOutputs(1,1)">Brenner EIN</button><button onclick="setManualOutputs(0,1)">Brenner AUS / Pumpe EIN</button><button onclick="setManualOutputs(0,0)">Brenner und Pumpe AUS</button></p><p><small>Brennerfreigabe nur bei gültigem Außen- und Kesselsensor sowie Kesseltemperatur unter 75 °C. Keine Freigabe für einen realen Ölbrenner.</small></p><h4>Hardware-Diagnose</h4><div id="relayDiag">Lade ...</div></section><p id="feedback" role="status" style="padding:8px 12px;background:#35516b;border-radius:8px">Bereit</p>
+<section id="mixer" class="tab"><h3>Mischer – Regelungsvorschau</h3>
+<p class="warn">P2 (AUF) und P3 (ZU) am PCF8574 sind reserviert und bleiben in dieser Firmware physisch AUS. Die Vorschau verändert weder Kessel- noch Pumpenregelung. Eine Motorfreigabe erfordert geprüfte Hardware.</p>
+<div id="mixerState">Lade Messwerte …</div>
+<p><button onclick="mixerCommand('off')">Vorschau AUS</button><button onclick="mixerCommand('auto')">Automatik-Vorschau</button><button onclick="mixerCommand('manual')">Manuelle Vorschau</button></p>
+<p><button onclick="mixerCommand('open')">AUF (Vorschau)</button><button onclick="mixerCommand('stop')">STOPP</button><button onclick="mixerCommand('close')">ZU (Vorschau)</button></p>
+<label>Totband ±K <input id="mixDeadband" type="number" min=".5" max="5" step=".5"></label>
+<label>Max. Vorlauf-Soll °C <input id="mixMaxTarget" type="number" min="25" max="70" step="1"></label>
+<label>Impuls (ms) <input id="mixPulseMs" type="number" min="500" max="5000" step="500"></label>
+<label>Pause (ms) <input id="mixPauseMs" type="number" min="5000" max="60000" step="1000"></label>
+<button onclick="saveMixerSettings()">Einstellungen speichern</button>
+<p><small>Die Solltemperatur ist vorläufig aus der Heizkurve abgeleitet und separat begrenzt. Vorschau nur bei gültigen Sensoren, aktiver Regelung und Pumpenanforderung.</small></p></section>
+<section id="overview" class="tab sel"><h3>Aktueller Zustand</h3><div style="padding:12px;background:#15283b;border-radius:9px;margin:8px 0"><strong id="regulationStatus">Regelung: Status wird geladen ...</strong><p><button id="simButton" onclick="heatControlSimCommand()">Regelung starten / stoppen</button></p><small>Nur bei sicher getrennten Relaisausgaengen testen. Start kann bei Sensorfehlern oder fehlender Uhrzeit abgelehnt werden.</small></div><div id="temperatureCards" class="temperature-cards"></div><div id="state">Lade ...</div><div id="scheduleState" style="padding:8px 0">Schaltuhr: Lade ...</div><h4>Betriebsart und manuelle Steuerung</h4><div id="manualState">Lade ...</div><button onclick="setManualMode('manual')">Manuelle Steuerung</button><button onclick="setManualMode('auto')">Automatik</button><p><button onclick="setManualOutputs(1,1)">Brenner + Pumpe EIN</button><button onclick="setManualOutputs(0,1)">Nur Pumpe EIN</button><button onclick="setManualOutputs(0,0)">Beide AUS</button></p><p><small>Brennerfreigabe nur bei gültigem Außen- und Kesselsensor sowie Kesseltemperatur unter 75 °C. Keine Freigabe für einen realen Ölbrenner.</small></p><h4>Hardware-Diagnose</h4><div id="relayDiag">Lade ...</div></section><p id="feedback" role="status" style="padding:8px 12px;background:#35516b;border-radius:8px">Bereit</p>
 <section id="events" class="tab"><h3>Ereignis- und Fehlerprotokoll</h3><p><small>Echte ADS1115-Messwerte und manuelle Tankbuchungen; Brenner- und Pumpenanforderungen sind Steuerbefehle, keine Rueckmeldung eines realen Brennerlaufs. Maximal 500 aktuelle Ereignisse im Web; CSV mit gespeichertem Verlauf.</small></p><label>Filter <select id="eventFilter" onchange="loadEvents()"><option value="">Alle</option><option>BRENNER</option><option>PUMPE</option><option>FREIGABE</option><option>SIMULATION</option><option>SYSTEM</option><option>DIAGNOSE</option><option>SENSORFEHLER</option><option>SENSOREN</option><option>RAUMQUELLE</option><option>RELAIS</option><option>OELTANK</option><option>OELLIEFERUNG</option></select></label><button onclick="loadEvents()">Aktualisieren</button><a href="/api/events.csv" style="color:#82d8ff">CSV herunterladen</a> <button onclick="resetEvents()">CSV sichern und Ereignisse löschen</button><p id="eventInfo"></p><div id="eventRows" style="max-height:450px;overflow:auto"></div></section>
-<section id="sensors" class="tab"><h3>Temperatursensoren (ADS1115)</h3><p>NTC-Sensoren: A0 Aussen 5 kOhm, A1 Raum 10 kOhm, A2 Kessel 5 kOhm (Nennwerte bei 25 Grad C). Die Mittelungszeit ist je NTC einstellbar; die Temperaturanzeige der Uebersicht wird alle 20 Sekunden erneuert. Im Sensor-Tab sind aktueller und gemittelter Wert direkt vergleichbar. Kennlinienannahme B=3950 K, noch nicht kalibriert.</p><label>Betriebsart <select id="inputMode"><option value="0">Temperatursimulation</option><option value="1">Reale Sensoren</option></select></label><button onclick="saveInputMode()">Betriebsart übernehmen</button><p><small>Reale Sensoren: ADS1115-Messwerte. Temperatursimulation: Temperaturen ueber den Tab Heizkurve einstellen; alle physischen Relaisausgaenge bleiben dabei AUS. Beim Wechsel wird die Regelung zunaechst gestoppt. Unabhaengige Sicherheitseinrichtungen bleiben erforderlich.</small></p><div class="sensor-summary"><h4>Raumtemperaturquelle</h4><label>Quelle <select id="roomSourceChoice"><option value="ntc">NTC</option><option value="wlan">WLAN-Thermometer</option></select></label><label>WLAN-IP <input id="roomSourceIp" placeholder="192.168.0.26"></label><button onclick="saveRoomSource()">Speichern</button><p id="roomSourceStatus"></p></div><div id="sensorState">Lade ...</div><div id="sensorFilterSettings" class="sensor-summary"><h4>Temperaturmittelung</h4><p>Gleitender Mittelwert, separat für jeden NTC. 0 Sekunden bedeutet ungefilterte Anzeige. Die Werte bleiben nach Neustart gespeichert.</p>
+<section id="sensors" class="tab"><h3>Temperatursensoren (ADS1115)</h3><p>NTC-Sensoren: A0 Aussen 5 kOhm, A1 Raum 10 kOhm, A2 Kessel 5 kOhm an 0x48. Zusatz-ADS1115 0x49: A0 Vorlauf, A1 Rücklauf, je 10 kΩ NTC mit 10 kΩ Festwiderstand (Nennwerte bei 25 °C). Die Mittelungszeit ist je NTC einstellbar; die Temperaturanzeige der Uebersicht wird alle 20 Sekunden erneuert. Im Sensor-Tab sind aktueller und gemittelter Wert direkt vergleichbar. Kennlinienannahme B=3950 K, noch nicht kalibriert.</p><label>Betriebsart <select id="inputMode"><option value="0">Temperatursimulation</option><option value="1">Reale Sensoren</option></select></label><button onclick="saveInputMode()">Betriebsart übernehmen</button><p><small>Reale Sensoren: ADS1115-Messwerte. Temperatursimulation: Temperaturen ueber den Tab Heizkurve einstellen; alle physischen Relaisausgaenge bleiben dabei AUS. Beim Wechsel wird die Regelung zunaechst gestoppt. Unabhaengige Sicherheitseinrichtungen bleiben erforderlich.</small></p><div class="sensor-summary"><h4>Raumtemperaturquelle</h4><label>Quelle <select id="roomSourceChoice"><option value="ntc">NTC</option><option value="wlan">WLAN-Thermometer</option></select></label><label>WLAN-IP <input id="roomSourceIp" placeholder="192.168.0.26"></label><button onclick="saveRoomSource()">Speichern</button><p id="roomSourceStatus"></p></div><div id="sensorState">Lade ...</div><div id="sensorFilterSettings" class="sensor-summary"><h4>Temperaturmittelung</h4><p>Gleitender Mittelwert, separat für jeden NTC. 0 Sekunden bedeutet ungefilterte Anzeige. Die Werte bleiben nach Neustart gespeichert.</p>
 <p><label>Außentemperatur (Sekunden) <input type="number" id="filterOutside" min="0" max="1800" step="1" value="300"></label> 0–1800 s</p>
 <p><label>Raumtemperatur (Sekunden) <input type="number" id="filterRoom" min="0" max="900" step="1" value="120"></label> 0–900 s</p>
 <p><label>Kesseltemperatur (Sekunden) <input type="number" id="filterBoiler" min="0" max="120" step="1" value="20"></label> 0–120 s</p>
-<button onclick="saveSensorFilters()">Mittelung speichern</button><p><small>Die ungefilterte Kesseltemperatur bleibt für die 75-°C-Abschaltung maßgeblich. Unabhängige Sicherheitseinrichtungen bleiben erforderlich.</small></p></div></section>
-<section id="curve" class="tab"><h3>Heizkurve</h3><p>Grafik der aktuell verwendeten HeatControl-Formel: Kessel-Soll = Raum-Soll + Steilheit × (Raum-Soll − Außen), begrenzt auf 25–75 °C. Die gemessene Raumtemperatur beeinflusst den Kessel-Sollwert derzeit nicht; eine spätere WLAN-Raumtemperaturregelung ist vorgesehen.</p>
+<p><label>Vorlauf (Sekunden) <input type="number" id="filterFlow" min="0" max="120" step="1" value="20"></label> 0–120 s</p><p><label>Rücklauf (Sekunden) <input type="number" id="filterReturn" min="0" max="120" step="1" value="20"></label> 0–120 s</p><button onclick="saveSensorFilters()">Mittelung speichern</button><p><small>Die ungefilterte Kesseltemperatur bleibt für die 75-°C-Abschaltung maßgeblich. Unabhängige Sicherheitseinrichtungen bleiben erforderlich.</small></p></div></section>
+<section id="curve" class="tab"><h3>Heizkurve</h3><p>Grafik der aktuell verwendeten HeatControl-Formel: Kessel-Soll = Raum-Soll + Steilheit × (Raum-Soll − Außen), zuzüglich Niveau und ggf. Testkorrektur, begrenzt auf 25–70 °C. Die gemessene Raumtemperatur beeinflusst den Kessel-Sollwert derzeit nicht; eine spätere WLAN-Raumtemperaturregelung ist vorgesehen.</p>
 <svg id="curveSvg" viewBox="0 0 640 315" role="img" aria-label="Heizkurve: Außentemperatur gegen Kesselsolltemperatur" style="width:100%;height:auto;background:#142335;border-radius:10px"></svg><div id="curveLegend" style="padding:8px;color:#b6c4d3"></div><div id="curveCursorInfo" role="status" style="padding:9px 12px;margin:6px 0;background:#172d42;border-radius:8px">Maus oder Finger über die Heizkurve bewegen, um genaue Werte abzulesen.</div><span id="simulationTempFields"><label>Außen °C <input id="outside" type="number" step="0.5"></label><label>Raum °C <input id="room" type="number" step="0.5"></label><label>Kessel °C <input id="boiler" type="number" step="0.5"></label></span><label>Steilheit <input id="slope" type="number" min="0.2" max="3" step="0.1"></label><label>Niveau / Parallelverschiebung °C <input id="curveLevel" type="number" min="-15" max="15" step="0.5"></label><label>Hysterese °C <input id="hysteresis" type="number" min="2" max="15" step="0.5"></label><label>Mindestlaufzeit (s) <input id="minBurnerOn" type="number" min="0" max="600" step="1"></label><label>Mindestpause (s) <input id="minBurnerOff" type="number" min="0" max="600" step="1"></label><label><input id="automatic" type="checkbox"> Automatik</label><p><button onclick="saveCurve()">Werte übernehmen</button></p></section>
 <section id="tank" class="tab"><h3>Öltankmanagement – Stahltank 4.200 Liter</h3>
 <p><small>Leicht bauchiger Stahltank: Ohne Peiltabelle wird die Füllhöhe nicht in Liter umgerechnet. Der Anfangsbestand wird manuell erfasst; Lieferungen werden hinzugebucht. Bei aktiver Regelung wird der aus der Brenneranforderung und dem eingestellten Öldurchsatz geschätzte Verbrauch automatisch abgezogen. Dies ist keine tatsächliche Ölverbrauchsmessung. Der Bestand wird alle 5 Minuten gesichert.</small></p>
@@ -49,9 +60,9 @@ body{font:16px system-ui;background:#111b26;color:#e7eef7;max-width:820px;margin
 <p class="warn">Bei aktiver Regelung werden Laufzeiten und Brennerstarts aus den Brenner- und Pumpenanforderungen berechnet, nicht aus Rückmeldungen angeschlossener Geräte. Der daraus geschätzte Ölverbrauch wird vom gespeicherten Tankbestand abgezogen, sofern ein Anfangsbestand erfasst ist. Betriebszähler werden alle 10 Minuten gesichert; die Statistik zeichnet alle 5 Minuten einen Messpunkt auf.</p>
 <div id="statsSummary">Lade Statistik ...</div>
 <label>Zeitraum <select id="statsHours" onchange="loadStats()"><option value="168" selected>7 Tage</option><option value="24">24 Stunden</option></select></label>
-<div id="statsCursorReadout" style="padding:8px;margin:8px 0;background:#1b3044;border-radius:8px">Cursor: Außen – · Raum – · Kessel –</div>
+<div id="statsCursorReadout" style="padding:8px;margin:8px 0;background:#1b3044;border-radius:8px">Cursor: Außen – · Raum – · Kessel – · Vorlauf – · Rücklauf –</div>
 <p><label>Jahresansicht <select id="tempRange" onchange="loadStats()"><option value="0">5-Minuten- / bisherige Ansicht</option><option value="720">30 Tage</option><option value="2160">90 Tage</option><option value="8760">365 Tage</option></select></label> <button onclick="annualZoom('temp',0.5)">Zoom +</button> <button onclick="annualZoom('temp',2)">Zoom −</button> <button onclick="annualZoom('temp',0)">Zurücksetzen</button></p><p><label>Position <input id="tempPan" type="range" min="0" max="1000" value="1000" oninput="annualPan('temp')"></label></p><svg id="statsSvg" viewBox="0 0 700 310" style="width:100%;height:auto;background:#142335;border-radius:10px" aria-label="Temperaturverlauf"></svg>
-<div id="statsLegend" style="font-size:13px;color:#b6c4d3">Außen · Raum · Kessel</div>
+<div id="statsLegend" style="font-size:13px;color:#b6c4d3">Außen · Raum · Kessel · Vorlauf · Rücklauf</div>
 <p><label>Angenommener Öldurchsatz (Liter/Stunde) <input id="oilRateInput" type="number" min="0.1" max="20" step="0.1"></label><button onclick="saveOilRate()">Öldurchsatz speichern</button></p>
 <p><a href="/api/history.csv" style="color:#82d8ff">Messwerte als CSV herunterladen</a> <button onclick="resetStatistics()">Statistik zurücksetzen</button></p>
 <p><small>Messintervall 5 Minuten, maximal 7 Tage. Mit LittleFS dauerhaft, andernfalls nur bis zum Neustart. Bei fehlender NTP-Uhr sind Zeitstempel 0 und nur die Laufzeit seit Neustart nutzbar.</small></p></section>
@@ -62,16 +73,16 @@ body{font:16px system-ui;background:#111b26;color:#e7eef7;max-width:820px;margin
 <script>
 let init=false,program=null,loadedProgram=false,simRunning=false,simBusy=false;const $=id=>document.getElementById(id);
 function feedback(msg){let x=document.getElementById('feedback');if(x)x.textContent=msg;}
-function tab(id){const enteringStats=id==='stats'&&!$('stats').classList.contains('sel');const enteringSchedule=id==='schedule'&&!$('schedule').classList.contains('sel');if(enteringSchedule&&program){if(currentDay>=0)collectPhases(currentDay);$('day').value=(new Date().getDay()+6)%7;renderPhases();}document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('sel',x.id===id));document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('sel',x.getAttribute('onclick')==="tab('"+id+"')"));if(enteringStats)loadStats();if(id==='tank'&&!$('tank').dataset.historyLoaded){$('tank').dataset.historyLoaded='1';loadTankHistory();loadOilChart();}}
+function tab(id){const enteringStats=id==='stats'&&!$('stats').classList.contains('sel');const enteringSchedule=id==='schedule'&&!$('schedule').classList.contains('sel');if(enteringSchedule&&program){if(currentDay>=0)collectPhases(currentDay);$('day').value=(new Date().getDay()+6)%7;renderPhases();}document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('sel',x.id===id));document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('sel',x.getAttribute('onclick').startsWith("tab('"+id+"')")));if(enteringStats)loadStats();if(id==='tank'&&!$('tank').dataset.historyLoaded){$('tank').dataset.historyLoaded='1';loadTankHistory();loadOilChart();}}
 async function loadSensorFilters(){
  try{const j=await(await fetch('/api/sensor-filter')).json();
- $('filterOutside').value=j.outside;$('filterRoom').value=j.room;$('filterBoiler').value=j.boiler;
+ $('filterOutside').value=j.outside;$('filterRoom').value=j.room;$('filterBoiler').value=j.boiler;$('filterFlow').value=j.flow;$('filterReturn').value=j.return;
  }catch(e){feedback('Mittelung konnte nicht geladen werden');}
 }
 async function saveSensorFilters(){
- const fields=[['filterOutside',1800],['filterRoom',900],['filterBoiler',120]];
+ const fields=[['filterOutside',1800],['filterRoom',900],['filterBoiler',120],['filterFlow',120],['filterReturn',120]];
  for(const [id,max] of fields){const v=Number($(id).value);if(!Number.isInteger(v)||v<0||v>max){feedback('Ungültige Mittelungszeit');return;}}
- if(await post('/api/sensor-filter',{outside:$('filterOutside').value,room:$('filterRoom').value,boiler:$('filterBoiler').value})){feedback('Sensor-Mittelung gespeichert');}
+ if(await post('/api/sensor-filter',{outside:$('filterOutside').value,room:$('filterRoom').value,boiler:$('filterBoiler').value,flow:$('filterFlow').value,return:$('filterReturn').value})){feedback('Sensor-Mittelung gespeichert');}
 }
 let curveCursorOutside=null;
 let curveLatestStatus=null;
@@ -81,7 +92,7 @@ function updateCurveCursor(){
  const marker=svg.querySelector('#curveCursorMarker');
  if(curveCursorOutside===null){if(marker)marker.setAttribute('visibility','hidden');return;}
  const a=curveCursorOutside,roomTarget=Number(j.targetRoom),slope=Number(j.slope),level=Number(j.curveLevel)||0;
- const set=Math.max(25,Math.min(75,roomTarget+slope*(roomTarget-a)+level));
+ const set=Math.max(25,Math.min(70,roomTarget+slope*(roomTarget-a)+level+(Number(j.curveTestOffset)||0)));
  const W=640,H=315,L=58,R=20,T=20,B=46;
  const x=L+(a+20)/40*(W-L-R),y=T+(75-set)/50*(H-T-B);
  if(marker){marker.setAttribute('transform','translate('+x.toFixed(2)+' '+y.toFixed(2)+')');marker.setAttribute('visibility','visible');}
@@ -101,12 +112,12 @@ function drawHeatingCurve(j){
  curveLatestStatus=j;
  const W=640,H=315,L=58,R=20,T=20,B=46;
  const x=t=>L+(t+20)/40*(W-L-R),y=t=>T+(75-t)/50*(H-T-B);
- const sp=a=>Math.max(25,Math.min(75,Number(j.targetRoom)+Number(j.slope)*(Number(j.targetRoom)-a)+(Number(j.curveLevel)||0)));
+ const sp=a=>Math.max(25,Math.min(70,Number(j.targetRoom)+Number(j.slope)*(Number(j.targetRoom)-a)+(Number(j.curveLevel)||0)+(Number(j.curveTestOffset)||0)));
  let h='';for(let t=25;t<=75;t+=10)h+=`<line x1="${L}" y1="${y(t)}" x2="${W-R}" y2="${y(t)}" stroke="#3a4e61"/><text x="${L-8}" y="${y(t)+4}" text-anchor="end" fill="#c5d3e0" font-size="13">${t}°</text>`;
  for(let t=-20;t<=20;t+=10)h+=`<line x1="${x(t)}" y1="${T}" x2="${x(t)}" y2="${H-B}" stroke="#3a4e61"/><text x="${x(t)}" y="${H-B+20}" text-anchor="middle" fill="#c5d3e0" font-size="13">${t}°</text>`;
  const path=Array.from({length:81},(_,i)=>{let a=-20+i*.5;return(i?'L':'M')+x(a).toFixed(1)+' '+y(sp(a)).toFixed(1)}).join(' ');
  let a=Math.max(-20,Math.min(20,Number(j.outside))),b=sp(Number(j.outside));
- h+=`<path d="${path}" fill="none" stroke="#5bd1fa" stroke-width="3"/><circle cx="${x(a)}" cy="${y(b)}" r="6" fill="#ffb454" stroke="#fff" stroke-width="2"/><g id="curveCursorMarker" visibility="hidden" pointer-events="none"><line x1="0" y1="${T-250}" x2="0" y2="250" stroke="#fff" stroke-width="1" stroke-dasharray="4 4" opacity=".65"/><circle r="7" fill="#fff" stroke="#173b54" stroke-width="2"/></g><text x="${W/2}" y="${H-5}" fill="#c5d3e0" text-anchor="middle" font-size="14">Außentemperatur (°C)</text><text x="8" y="14" fill="#c5d3e0" font-size="12">Kesselsoll (°C)</text>`;
+ h+=`<path d="${path}" fill="none" stroke="#5bd1fa" stroke-width="3"/>${j.outside==null?"":`<circle cx="${x(a)}" cy="${y(b)}" r="6" fill="#ffb454" stroke="#fff" stroke-width="2"/>`}<g id="curveCursorMarker" visibility="hidden" pointer-events="none"><line x1="0" y1="${T-250}" x2="0" y2="250" stroke="#fff" stroke-width="1" stroke-dasharray="4 4" opacity=".65"/><circle r="7" fill="#fff" stroke="#173b54" stroke-width="2"/></g><text x="${W/2}" y="${H-5}" fill="#c5d3e0" text-anchor="middle" font-size="14">Außentemperatur (°C)</text><text x="8" y="14" fill="#c5d3e0" font-size="12">Kesselsoll (°C)</text>`;
  svg.innerHTML=h;
  svg.style.touchAction='none';
  svg.onpointermove=moveCurveCursor;
@@ -158,7 +169,12 @@ async function loadSlopeTest(){
   }
  }catch(e){$('slopeTestState').textContent='Auswertung fehlgeschlagen: '+e.message}
 }
-let statsCursorData=[];
+const tempSeries=[['a','#56c8ff'],['r','#69df94'],['b','#ffb454'],['v','#fc7294'],['rl','#c49bff']];
+const tempKeys=tempSeries.map(p=>p[0]);
+const tempNames=["Außen","Raum","Kessel","Vorlauf","Rücklauf"];
+const validTemp=v=>v!=null&&Number.isFinite(Number(v));
+const formatTemp=v=>validTemp(v)?Number(v).toFixed(1)+" °C":"—";
+let statsCursorData=[],statsY=v=>20+(70-v)/90*250;
 function showStatsCursor(event){
  const data=statsCursorData,svg=$('statsSvg');
  if(!data.length)return;
@@ -167,13 +183,13 @@ function showStatsCursor(event){
  const x=(event.clientX-rect.left)*700/rect.width;
  const i=Math.max(0,Math.min(data.length-1,Math.round((x-45)/639*Math.max(1,data.length-1))));
  const p=data[i],cx=45+i/Math.max(1,data.length-1)*639;
- const fmt=v=>Number.isFinite(Number(v))?Number(v).toFixed(1)+' °C':'–';
+ const fmt=v=>validTemp(v)?Number(v).toFixed(1)+' °C':'–';
  const when=p.t?new Date(p.t*1000).toLocaleString('de-DE'):'Laufzeit '+Math.round(p.u/60)+' min';
- $('statsCursorReadout').textContent=when+' | Außen '+fmt(p.a)+' | Raum '+fmt(p.r)+' | Kessel '+fmt(p.b);
- const y=v=>20+(70-v)/90*250;
+ $('statsCursorReadout').textContent=when+' | Außen '+fmt(p.a)+' | Raum '+fmt(p.r)+' | Kessel '+fmt(p.b)+' | Vorlauf '+fmt(p.v)+' | Rücklauf '+fmt(p.rl);
+ const y=statsY;
  let h='<line x1="'+cx+'" x2="'+cx+'" y1="20" y2="270" stroke="white" stroke-dasharray="4 3"/>';
- for(const [key,color] of [['a','#56c8ff'],['r','#69df94'],['b','#ffb454']]){
-  if(Number.isFinite(Number(p[key])))h+='<circle cx="'+cx+'" cy="'+y(p[key])+'" r="5" fill="'+color+'" stroke="white"/>';
+ for(const [key,color] of tempSeries){
+  if(validTemp(p[key]))h+='<circle cx="'+cx+'" cy="'+y(p[key])+'" r="5" fill="'+color+'" stroke="white"/>';
  }
  const layer=$('statsCursorLayer');if(layer)layer.innerHTML=h;
 }
@@ -191,7 +207,7 @@ async function annualLoad(id,rate){
  const hours=Number($(id+'Range').value);
  const response=await fetch('/api/history/annual?hours='+hours,{cache:'no-store'});
  if(!response.ok)throw Error('HTTP '+response.status);
- const rows=await response.json();
+ const rows=(await response.json()).sort((a,b)=>a.t-b.t);
  const old=annualViews[id];
  annualViews[id]={rows,rate,hours,factor:old&&old.hours===hours?old.factor:1};
  if(!old||old.hours!==hours)$(id+'Pan').value=1000;
@@ -220,7 +236,7 @@ function annualDraw(id){
   const k=daily?dayKey(p.t):p.t;
   let b=bins.get(k);if(!b){b={t:k,burn:0,covered:0};bins.set(k,b);}
   b.burn+=p.burn;b.covered+=p.covered;
-  for(const key of ['a','r','b']){
+  for(const key of tempKeys){
    if(p[key]==null)continue;
    b[key+'sum']=(b[key+'sum']||0)+p[key];b[key+'n']=(b[key+'n']||0)+1;
    b[key]=b[key+'sum']/b[key+'n'];
@@ -231,7 +247,7 @@ function annualDraw(id){
  }
  const data=[...bins.values()];
  const x=t=>L+(t-start)/Math.max(1,window)*(W-L-R);
- const temps=data.flatMap(p=>oil?[p.low]:['a','r','b'].flatMap(k=>[p[k+'lo'],p[k+'hi']])).filter(Number.isFinite);
+ const temps=data.flatMap(p=>oil?[p.low]:tempKeys.flatMap(k=>[p[k+'lo'],p[k+'hi']])).filter(Number.isFinite);
  const lo=temps.length?Math.floor(Math.min(...temps)/5)*5-5:0,hi=temps.length?Math.ceil(Math.max(...temps)/5)*5+5:10;
  const maxOil=Math.max(.2,...data.map(p=>p.burn*v.rate/3600));
  const y=t=>H-B-(t-lo)/(hi-lo)*(H-T-B),yo=t=>H-B-t/maxOil*(H-T-B);
@@ -242,7 +258,7 @@ function annualDraw(id){
   const bw=Math.max(1,Math.min(40,(W-L-R)*(daily?86400:3600)/window*.7));
   for(const p of data){if(!p.covered)continue;const py=yo(p.burn*v.rate/3600);h+=`<rect x="${x(p.t)-bw/2}" y="${py}" width="${bw}" height="${H-B-py}" fill="#50b6ab"/>`;}
  }
- for(const [key,color] of oil?[['low','#70c6ff']]:[['a','#56c8ff'],['r','#69df94'],['b','#ffb454']]){
+ for(const [key,color] of oil?[['low','#70c6ff']]:tempSeries){
   let path='',prev=null;
   for(const p of data){
    if(!Number.isFinite(p[key])){prev=null;continue;}
@@ -254,7 +270,7 @@ function annualDraw(id){
   h+=`<path d="${path}" fill="none" stroke="${color}" stroke-width="1.8"/>`;
  }
  svg.innerHTML=h+'<g id="'+id+'AnnualCursor" pointer-events="none"></g>';
- info.textContent=(daily?'Tageswerte':'Stundenwerte')+' | '+data.length+' Zeitabschnitte | '+(oil?'Öl (geschätzt) / Tagestiefsttemperatur':'Außen / Raum / Kessel: Mittelwert und Min–Max')+' | nur abgeschlossene Stunden';
+ info.textContent=(daily?'Tageswerte':'Stundenwerte')+' | '+data.length+' Zeitabschnitte | '+(oil?'Öl (geschätzt) / Tagestiefsttemperatur':'Außen / Raum / Kessel / Vorlauf / Rücklauf: Mittelwert und Min–Max')+' | nur abgeschlossene Stunden';
  cursor.textContent=data.length?'Cursor über die Grafik bewegen':'Noch keine Daten in diesem Zeitraum';
  svg.onpointerleave=null;
  svg.onpointermove=e=>{
@@ -262,7 +278,7 @@ function annualDraw(id){
   const rect=svg.getBoundingClientRect(),px=(e.clientX-rect.left)*W/rect.width;
   let p=data[0];for(const q of data)if(Math.abs(x(q.t)-px)<Math.abs(x(p.t)-px))p=q;
   const fmt=n=>Number.isFinite(n)?n.toFixed(1)+' °C':'–';
-  cursor.textContent=new Date(p.t*1000).toLocaleString('de-DE')+' | '+(oil?(p.covered?(p.burn*v.rate/3600).toFixed(2)+' L':'Öl –')+' | Tiefst '+fmt(p.low):['a','r','b'].map((k,i)=>['Außen','Raum','Kessel'][i]+' '+fmt(p[k])+' ('+fmt(p[k+'lo'])+' bis '+fmt(p[k+'hi'])+')').join(' | '));
+  cursor.textContent=new Date(p.t*1000).toLocaleString('de-DE')+' | '+(oil?(p.covered?(p.burn*v.rate/3600).toFixed(2)+' L':'Öl –')+' | Tiefst '+fmt(p.low):tempKeys.map((k,i)=>tempNames[i]+' '+fmt(p[k])+' ('+fmt(p[k+'lo'])+' bis '+fmt(p[k+'hi'])+')').join(' | '));
   $(id+'AnnualCursor').innerHTML=`<line x1="${x(p.t)}" x2="${x(p.t)}" y1="${T}" y2="${H-B}" stroke="white" stroke-dasharray="4 3"/>`;
  };
  svg.onwheel=e=>{e.preventDefault();annualZoom(id,e.deltaY<0?.75:1.333333);};
@@ -281,16 +297,20 @@ async function loadStats(){
   const data=await(await fetch('/api/history?hours='+$('statsHours').value,{cache:'no-store'})).json();
   statsCursorData=data;
   const svg=$('statsSvg'), W=700,H=310,L=45,R=16,T=20,B=40;
-  const x=i=>L+(i/Math.max(1,data.length-1))*(W-L-R), y=t=>T+(70-t)/90*(H-T-B);
-  let out='';for(let t=-20;t<=70;t+=10)out+=`<line x1="${L}" y1="${y(t)}" x2="${W-R}" y2="${y(t)}" stroke="#3a4e61"/><text x="${L-7}" y="${y(t)+4}" text-anchor="end" fill="#c5d3e0" font-size="12">${t}°</text>`;
-  for(const [key,color] of [['a','#56c8ff'],['r','#69df94'],['b','#ffb454']]){
-   if(data.length)out+=`<polyline points="${data.map((p,i)=>x(i).toFixed(1)+','+y(p[key]).toFixed(1)).join(' ')}" fill="none" stroke="${color}" stroke-width="2"/>`;
+  const temps=data.flatMap(p=>tempKeys.map(k=>p[k])).filter(validTemp).map(Number);
+  const low=Math.min(-20,Math.floor(Math.min(...temps)/10)*10),high=Math.max(70,Math.ceil(Math.max(...temps)/10)*10);
+  const x=i=>L+(i/Math.max(1,data.length-1))*(W-L-R), y=t=>T+(high-t)/(high-low)*(H-T-B);statsY=y;
+  let out='';for(let t=low;t<=high;t+=10)out+=`<line x1="${L}" y1="${y(t)}" x2="${W-R}" y2="${y(t)}" stroke="#3a4e61"/><text x="${L-7}" y="${y(t)+4}" text-anchor="end" fill="#c5d3e0" font-size="12">${t}°</text>`;
+  for(const [key,color] of tempSeries){
+   let path='',previous=false;
+   for(let i=0;i<data.length;i++){const p=data[i];if(!validTemp(p[key])){previous=false;continue;}path+=(previous?'L':'M')+x(i).toFixed(1)+' '+y(p[key]).toFixed(1)+' ';previous=true;}
+   if(path)out+=`<path d="${path}" fill="none" stroke="${color}" stroke-width="2"/>`;
   }
   if(data.length>1){const n=data.length;for(let i=0;i<5;i++){const ix=Math.round(i*(n-1)/4),p=data[ix];const stamp=p.t?new Date(p.t*1000).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'+'+Math.round(p.u/60)+'m';out+=`<text x="${x(ix)}" y="${H-10}" text-anchor="middle" fill="#c5d3e0" font-size="11">${stamp}</text>`;}}
   svg.innerHTML=out+'<g id="statsCursorLayer" pointer-events="none"></g>';
   svg.onpointermove=showStatsCursor;
   svg.onpointerleave=clearStatsCursor;
-  $('statsLegend').textContent=`Außen (blau) · Raum (grün) · Kessel (orange) | ${data.length} Messpunkte`;
+  $('statsLegend').textContent=`Außen (blau) · Raum (grün) · Kessel (orange) · Vorlauf (rosa) · Rücklauf (violett) | ${data.length} Messpunkte`;
  }catch(e){$('statsSummary').textContent='Statistik nicht verfügbar: '+e.message;}
  finally{statsLoading=false;}
 }
@@ -475,10 +495,25 @@ async function loadTank(){try{const j=await(await fetch('/api/tank',{cache:'no-s
 async function setTankLevel(){if(await post('/api/tank',{action:'set',liters:$('tankLiters').value})){await loadTank();await loadTankHistory()}}
 async function addTankDelivery(){if(!confirm('Heizöllieferung zum gespeicherten Bestand addieren?'))return;if(await post('/api/tank',{action:'delivery',liters:$('tankDelivery').value})){ $('tankDelivery').value='';await loadTank();await loadTankHistory()}}
 let statusLoading=false;
-async function load(){if(statusLoading)return;statusLoading=true;try{let j=await(await fetch('/api/status',{cache:'no-store'})).json();simRunning=!!j.simulationRunning;$('firmwareBuild').textContent='Version '+(j.version||'0.5.9.2')+' | Build '+(j.build||'?')+' | Git '+(j.git||'?');$('regulationStatus').textContent='Regelung: '+(simRunning?'AKTIV':'GESPERRT');$('simButton').textContent=simRunning?'Regelung STOPPEN':'Regelung STARTEN';$('simButton').disabled=false;const shown=displayedTemperatures(j);$('simulationTempFields').style.display=j.inputMode===0?'inline':'none';const phaseText=!j.scheduleEnabled?'Schaltuhr AUS':!j.clockValid?'Schaltuhr EIN – Uhrzeit ungültig':j.holidayActive?'Schaltuhr EIN – Urlaubsbetrieb':j.activePhase>=0?'Schaltuhr EIN – Phase '+(j.activePhase+1)+' AKTIV (Komfort)':'Schaltuhr EIN – keine Phase aktiv (Absenkung)';$('scheduleState').textContent=phaseText+' | Bezugstemperatur: '+j.targetRoom+' °C';$('manualState').textContent=j.manualMode?'Handbetrieb – Brenneranforderung '+(j.burnerDemand?'EIN':'AUS')+' / Pumpenanforderung '+(j.pumpDemand?'EIN':'AUS'):'Automatikbetrieb';$('state').innerHTML=`Außen: ${shown.outside} °C<br>Raum: ${shown.room} °C<br>Kessel: ${shown.boiler} °C<br>Heizkurve Soll: ${j.setpoint} °C<br>Kessel EIN-Schwelle: ${(Number(j.setpoint)-Number(j.hysteresis)/2).toFixed(1)} °C<br>Kessel AUS-Schwelle: ${(Number(j.setpoint)+Number(j.hysteresis)/2).toFixed(1)} °C<br>Heizkurven-Bezugstemperatur: ${j.targetRoom} °C (einstellbar unter Schaltuhr: Komfort / Absenkung / Urlaub)<br>Brenneranforderung: <b>${j.burnerDemand?'EIN':'AUS'}</b><br>Heizkreispumpenanforderung: <b>${j.pumpDemand?'EIN':'AUS'}</b> – ${j.pumpReason}${j.pumpReason==='Pumpennachlauf'?' ('+j.pumpOverrunRemaining+' s)':''}<br>Mindestlaufzeit: ${j.minBurnerOn} s / Mindestpause: ${j.minBurnerOff} s<br>Schaltsperre verbleibend: ${j.burnerLockRemaining} s<br>Sensorbetrieb: ${j.inputMode===1?'Reale Sensoren':'Software'}<br>Regelung: ${j.simulationRunning?'AKTIV':'GESPERRT'}<br>Brennerhinweis: <b>${j.burnerBlockReason}</b><br>Uhrzeit: ${j.clockText||'--:--'}<br>Urlaub: ${j.holidayActive?'AKTIV':'inaktiv'}<br>Brenneranforderungen (Starts): ${j.burnerStarts}<br>Brenneranforderungszeit: ${formatDuration(j.burnerSeconds)}<br>Ölverbrauch (geschätzt): ${j.oilEstimate} l bei ${j.oilRate} l/h<br>Regelungsdauer: ${formatDuration(j.simulationSeconds)}`; if(document.activeElement!==$('inputMode'))$('inputMode').value=j.inputMode;if(!init){for(let k of ['outside','room','boiler','slope','curveLevel','hysteresis','minBurnerOn','minBurnerOff'])$(k).value=j[k];$('automatic').checked=j.automatic;for(let k of ['pumpMode','pumpOverrun','summerCutoff','frostThreshold'])$(k).value=j[k];init=true}$('pumpState').innerHTML='Heizkreispumpenanforderung: <b>'+(j.pumpDemand?'EIN':'AUS')+'</b> – '+j.pumpReason+'<br>Witterungsheizbetrieb: '+(j.pumpHeatRequest?'JA':'NEIN')+'<br>Frostanforderung: '+(j.pumpFrostRequest?'JA':'NEIN')+'<br>Sommergrenze erreicht: '+(j.pumpSummerLock?'JA':'NEIN')+'<br>Nachlauf verbleibend: '+j.pumpOverrunRemaining+' s';if(!loadedProgram){await loadProgram();loadedProgram=true}await loadSensors();await loadRelayDiagnostics();drawHeatingCurve(j);await loadTank();}catch(e){$('state').textContent='Verbindung fehlgeschlagen: '+e}finally{statusLoading=false}}
+async function load(){if(statusLoading)return;statusLoading=true;try{let j=await(await fetch('/api/status',{cache:'no-store'})).json();simRunning=!!j.simulationRunning;$('firmwareBuild').textContent='Version '+(j.version||'0.6.0')+' | Build '+(j.build||'?')+' | Git '+(j.git||'?');$('regulationStatus').textContent='Regelung: '+(simRunning?'AKTIV':'GESPERRT');$('simButton').textContent=simRunning?'Regelung STOPPEN':'Regelung STARTEN';$('simButton').disabled=false;const shown=displayedTemperatures(j);renderTemperatures(shown,j);renderMixer(j);$('simulationTempFields').style.display=j.inputMode===0?'inline':'none';const phaseText=!j.scheduleEnabled?'Schaltuhr AUS':!j.clockValid?'Schaltuhr EIN – Uhrzeit ungültig':j.holidayActive?'Schaltuhr EIN – Urlaubsbetrieb':j.activePhase>=0?'Schaltuhr EIN – Phase '+(j.activePhase+1)+' AKTIV (Komfort)':'Schaltuhr EIN – keine Phase aktiv (Absenkung)';$('scheduleState').textContent=phaseText+' | Bezugstemperatur: '+j.targetRoom+' °C';$('manualState').textContent=j.manualMode?'Manuelle Steuerung':j.automatic?'Automatik':'Automatik ausgeschaltet';$('state').innerHTML=`Kessel EIN-Schwelle: ${(Number(j.setpoint)-Number(j.hysteresis)/2).toFixed(1)} °C<br>Kessel AUS-Schwelle: ${(Number(j.setpoint)+Number(j.hysteresis)/2).toFixed(1)} °C<br>Heizkurven-Bezugstemperatur: ${j.targetRoom} °C (einstellbar unter Schaltuhr: Komfort / Absenkung / Urlaub)<br>Brenneranforderung: <b>${j.burnerDemand?'EIN':'AUS'}</b><br>Heizkreispumpenanforderung: <b>${j.pumpDemand?'EIN':'AUS'}</b> – ${j.pumpReason}${j.pumpReason==='Pumpennachlauf'?' ('+j.pumpOverrunRemaining+' s)':''}<br>Mindestlaufzeit: ${j.minBurnerOn} s / Mindestpause: ${j.minBurnerOff} s<br>Schaltsperre verbleibend: ${j.burnerLockRemaining} s<br>Sensorbetrieb: ${j.inputMode===1?'Reale Sensoren':'Software'}<br>Regelung: ${j.simulationRunning?'AKTIV':'GESPERRT'}<br>Brennerhinweis: <b>${j.burnerBlockReason}</b><br>Uhrzeit: ${j.clockText||'--:--'}<br>Urlaub: ${j.holidayActive?'AKTIV':'inaktiv'}<br>Brenneranforderungen (Starts): ${j.burnerStarts}<br>Brenneranforderungszeit: ${formatDuration(j.burnerSeconds)}<br>Ölverbrauch (geschätzt): ${j.oilEstimate} l bei ${j.oilRate} l/h<br>Regelungsdauer: ${formatDuration(j.simulationSeconds)}`; if(document.activeElement!==$('inputMode'))$('inputMode').value=j.inputMode;if(!init){for(let k of ['outside','room','boiler','slope','curveLevel','hysteresis','minBurnerOn','minBurnerOff'])$(k).value=j[k];$('automatic').checked=j.automatic;for(let k of ['pumpMode','pumpOverrun','summerCutoff','frostThreshold'])$(k).value=j[k];init=true}$('pumpState').innerHTML='Heizkreispumpenanforderung: <b>'+(j.pumpDemand?'EIN':'AUS')+'</b> – '+j.pumpReason+'<br>Witterungsheizbetrieb: '+(j.pumpHeatRequest?'JA':'NEIN')+'<br>Frostanforderung: '+(j.pumpFrostRequest?'JA':'NEIN')+'<br>Sommergrenze erreicht: '+(j.pumpSummerLock?'JA':'NEIN')+'<br>Nachlauf verbleibend: '+j.pumpOverrunRemaining+' s';if(!loadedProgram){await loadProgram();loadedProgram=true}await loadSensors();await loadRelayDiagnostics();drawHeatingCurve(j);await loadTank();}catch(e){$('state').textContent='Verbindung fehlgeschlagen: '+e}finally{statusLoading=false}}
+function renderTemperatures(shown,j){
+ const rows=[['Außen',shown.outside],['Raum',shown.room],['Kessel',shown.boiler],['Kessel-Soll',j.setpoint],['Vorlauf',shown.flow],['Rücklauf',shown.return]];
+ $('temperatureCards').innerHTML=rows.map(([name,value])=>`<div class="temperature-card"><span>${name}</span><strong>${formatTemp(value)}</strong></div>`).join('');
+}
+function renderMixer(j){
+ const m=j.mixer;if(!m)return;
+ $('mixerState').textContent=m.mode+' | Vorschau: '+m.direction+' | Physische Ausgänge AUS | Vorlauf '+formatTemp(j.flow)+' / Soll '+formatTemp(m.target)+' | Rücklauf '+formatTemp(j.return)+' | Spreizung '+formatTemp(j.deltaT)+' | '+(m.valid?'Vorschau bereit':'Sensoren / Pumpe / Regelung nicht bereit');
+}
+async function loadMixerSettings(){
+ try{const r=await fetch('/api/mixer',{cache:'no-store'});if(!r.ok)throw Error(r.status);const m=await r.json();
+ $('mixDeadband').value=m.deadband;$('mixMaxTarget').value=m.maxTarget;$('mixPulseMs').value=m.pulseMs;$('mixPauseMs').value=m.pauseMs;
+ }catch(e){feedback('Mischereinstellungen nicht verfügbar: '+e.message);}
+}
+async function mixerCommand(cmd){if(await post('/api/mixer',{cmd}))await load();}
+async function saveMixerSettings(){if(await post('/api/mixer',{cmd:'settings',deadband:$('mixDeadband').value,maxTarget:$('mixMaxTarget').value,pulseMs:$('mixPulseMs').value,pauseMs:$('mixPauseMs').value})){await loadMixerSettings();await load();}}
 async function loadRelayDiagnostics(){try{const r=await fetch('/api/relay',{cache:'no-store'});const j=await r.json();$('relayDiag').textContent='PCF8574 (0x20): '+(j.present?'ERKANNT':'NICHT ANGESCHLOSSEN')+' | ADS1115: 0x48 | Brenneranforderung: '+(j.burnerDemand?'EIN':'AUS')+' | Pumpenanforderung: '+(j.pumpDemand?'EIN':'AUS')+' | Relaisausgänge: '+(j.outputsEnabled?'FREIGEGEBEN (Niedervolt-Test)':'GESPERRT')+' | I2C-Fehler: '+j.errors;}catch(e){$('relayDiag').textContent='Diagnose nicht verfuegbar: '+e.message;}}
 let visibleTemperatures=null,visibleTemperaturesAt=0;
-function displayedTemperatures(j){const now=Date.now();if(!visibleTemperatures||now-visibleTemperaturesAt>=20000||[j.outside,j.room,j.boiler].some(v=>v===null||v===undefined||!Number.isFinite(Number(v)))){visibleTemperatures={outside:j.outside,room:j.room,boiler:j.boiler};visibleTemperaturesAt=now;}return visibleTemperatures;}
+function displayedTemperatures(j){const now=Date.now();if(!visibleTemperatures||now-visibleTemperaturesAt>=20000||['outside','room','boiler','flow','return'].some(k=>validTemp(j[k])!==validTemp(visibleTemperatures[k]))){visibleTemperatures={outside:j.outside,room:j.room,boiler:j.boiler,flow:j.flow,return:j.return};visibleTemperaturesAt=now;}return visibleTemperatures;}
 async function loadRoomSource(){
  try{
   const r=await fetch('/api/room-source',{cache:'no-store'});
@@ -503,7 +538,7 @@ async function loadSensors(){
  try{
   const r=await fetch('/api/sensors',{cache:'no-store'});
   if(!r.ok)throw Error(r.status);
-  const j=await r.json(),names=['Außen','Raum-NTC','Kessel'];
+  const j=await r.json(),names=['Außen (0x48 A0)','Raum-NTC (0x48 A1)','Kessel (0x48 A2)','Vorlauf (0x49 A0)','Rücklauf (0x49 A1)'];
   const value=(v,d,unit)=>v==null||!Number.isFinite(Number(v))?'—':Number(v).toFixed(d)+' '+unit;
   const rows=j.channels.map((c,i)=>'<tr><th scope="row">'+names[i]+'</th>'+
     (c.valid
@@ -511,7 +546,7 @@ async function loadSensors(){
       :'<td colspan="4" style="color:#ffb0a9">Sensorfehler / ungültig</td>')+'</tr>').join('');
   const wlanRow='<tr id="wlanSensorRow" hidden><th scope="row">Raum WLAN</th><td id="wlanSensorValue">—</td><td id="wlanSensorState">—</td><td id="wlanSensorAge">—</td><td>IP siehe oben</td></tr>';
   $('sensorState').innerHTML='<div class="sensor-summary">ADS1115: '+(j.connected?'verbunden':'nicht gefunden')+
-    ' · I²C-Fehler: '+j.i2cErrors+' · Wiederherstellungen: '+j.recoveries+'</div>'+
+    ' · Zusatz-ADS1115 0x49: '+(j.circuitConnected?'verbunden':'nicht gefunden')+' · I²C-Fehler: '+j.i2cErrors+' · Wiederherstellungen: '+j.recoveries+'</div>'+
     '<div class="sensor-table-wrap"><table class="sensor-table"><thead><tr><th>Sensor</th><th>Aktuell</th><th>Mittel (individuell)</th><th>Spannung</th><th>Widerstand</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
     '<p><small>Aktuell: letzter Messwert. Mittel: gleitender Temperaturmittelwert.</small></p>';
   await loadRoomSource();

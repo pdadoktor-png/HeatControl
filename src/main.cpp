@@ -5,7 +5,7 @@
 #ifndef HEATCONTROL_BUILD_NUMBER
 #define HEATCONTROL_BUILD_NUMBER "0"
 #endif
-#define HEATCONTROL_VERSION "0.5.9.2"
+#define HEATCONTROL_VERSION "0.6.0"
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <WebServer.h>
@@ -19,14 +19,17 @@
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
 #include "RoomSource.h"
+#include "CircuitControl.h"
 
-// HeatControl v0.5.9.2 | Build 0001: Strukturierung des Quellcodes, unveraenderte Regelungslogik.
+// HeatControl v0.6.0: Zusatzkreis-Messung, Vorschau, gemeinsame Bedienung und kompatible Historie.
 // Basis: v0.5.9, Simulation mit Niedervolt-Pruefstand-Automatik.
 // OTA nur im Heim-WLAN (STA), nie im offenen Test-Access-Point.
 #ifndef HEATCONTROL_OTA_PASSWORD
 #define HEATCONTROL_OTA_PASSWORD ""
 #endif
 static void relayOff();
+static void mixerStop();
+static void relayUpdate();
 static bool relayPinsInitialized = false;
 // PCF8574 erkannt und initialisiert
 static String relayDiagnosticJson();
@@ -51,7 +54,7 @@ return;
     }
 ArduinoOTA.setHostname("heatcontrol");
 ArduinoOTA.setPassword(HEATCONTROL_OTA_PASSWORD);
-ArduinoOTA.onStart([](){relayOtaInProgress=true;relayArmed=false;relayOff();Serial.println("OTA: Firmwaretransfer gestartet");});
+ArduinoOTA.onStart([](){relayOtaInProgress=true;relayArmed=false;mixerStop();relayOff();Serial.println("OTA: Firmwaretransfer gestartet");});
 ArduinoOTA.onEnd([](){Serial.println("OTA: abgeschlossen, Neustart");});
 ArduinoOTA.onError([](ota_error_t error){relayOtaInProgress=false;relayOff();Serial.printf("OTA: Fehler %u\n",(unsigned)error);});
 ArduinoOTA.begin();
@@ -71,6 +74,8 @@ WebServer server(80);
 Preferences prefs;
 RoomSource roomSource;
 float outsideTemp=NAN, roomTemp=NAN, boilerTemp=NAN;
+float flowTemp=NAN, returnTemp=NAN;
+static MixerPreview mixer;
 float slope=1.2f, curveLevel=0.0f, targetRoom=21, hysteresis=5;
 uint16_t minBurnerOnSeconds=30, minBurnerOffSeconds=20;
 // Nur Testbetrieb
@@ -267,9 +272,10 @@ File f=LittleFS.open(HISTORY_FILE,"r");
     while(f.available()){
 String line=f.readStringUntil('\n');
 unsigned long e,u,st,bs,ps;
-      int a,r,b,fl;
-      if(sscanf(line.c_str(),"%lu,%lu,%d,%d,%d,%d,%lu,%lu,%lu",&e,&u,&a,&r,&b,&fl,&st,&bs,&ps)==9){
-HistorySample h={(uint32_t)e,(uint32_t)u,(int16_t)a,(int16_t)r,(int16_t)b,(uint8_t)fl,(uint32_t)st,(uint32_t)bs,(uint32_t)ps};
+      int a,r,b,fl,v=INT16_MIN,rl=INT16_MIN;
+      int fields=sscanf(line.c_str(),"%lu,%lu,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d",&e,&u,&a,&r,&b,&fl,&st,&bs,&ps,&v,&rl);
+      if(fields==9 || fields==11){
+HistorySample h={(uint32_t)e,(uint32_t)u,(int16_t)a,(int16_t)r,(int16_t)b,(uint8_t)fl,(uint32_t)st,(uint32_t)bs,(uint32_t)ps,(int16_t)v,(int16_t)rl};
         historyInsert(h);
       }
     }
@@ -285,11 +291,18 @@ struct AnnualHour {
  int32_t sum[3];
  uint16_t n[3],burn,covered;
 };
+// V1 archive remains byte-for-byte readable. New V2 files hold both circuit sensors.
+struct AnnualHourV2 {
+ AnnualHour base;
+ int16_t lo[2],hi[2];
+ int32_t sum[2];
+ uint16_t n[2];
+};
 static uint32_t annualLast=0;
 static uint32_t annualErrors=0;
 static bool annualScanned=false;
 static const uint32_t ANNUAL_BLOCK=30UL*86400UL;
-static String annualPath(uint32_t block){return String("/annual-")+String(block)+".bin";}
+static String annualPath(uint32_t block,bool v2=false){return String(v2?"/annual2-":"/annual-")+String(block)+".bin";}
 static void annualScan(uint32_t now){
  if(annualScanned)return;
  annualScanned=true;
@@ -298,12 +311,14 @@ static void annualScan(uint32_t now){
  File f=root.openNextFile();
  while(f){
   String name=f.name();if(!name.startsWith("/"))name="/"+name;
-  if(name.startsWith("/annual-")&&name.endsWith(".bin")){
-   uint32_t block=name.substring(8).toInt();
+  if((name.startsWith("/annual-")||name.startsWith("/annual2-"))&&name.endsWith(".bin")){
+   bool v2=name.startsWith("/annual2-");
+   uint32_t block=name.substring(v2?9:8).toInt();
    if(block+13<now/ANNUAL_BLOCK){f.close();LittleFS.remove(name.c_str());}
-   else if(f.size()>=sizeof(AnnualHour)){
-    AnnualHour h;size_t pos=(f.size()/sizeof(h)-1)*sizeof(h);
-    if(f.seek(pos)&&f.read((uint8_t*)&h,sizeof(h))==sizeof(h))annualLast=max(annualLast,h.t);
+   else {
+    const size_t size=v2?sizeof(AnnualHourV2):sizeof(AnnualHour);
+    if(f.size()>=size){AnnualHour h;size_t pos=(f.size()/size-1)*size;
+    if(f.seek(pos)&&f.read((uint8_t*)&h,sizeof(h))==sizeof(h))annualLast=max(annualLast,h.t);}
    }
   }
   f.close();f=root.openNextFile();
@@ -314,27 +329,34 @@ static void annualCollect(uint32_t now){
  if(!historyFS||now<1700000000)return;
  annualScan(now);
  uint32_t complete=now/3600*3600;
- AnnualHour h={};HistorySample prev={};
+ AnnualHourV2 rec={}; AnnualHour &h=rec.base;HistorySample prev={};
  auto flush=[&](){
   if(!h.t||h.t<=annualLast||h.t>=complete)return;
-  String path=annualPath(h.t/ANNUAL_BLOCK);
+  String path=annualPath(h.t/ANNUAL_BLOCK,true);
   File f=LittleFS.open(path.c_str(),"a");
   if(!f){annualErrors++;return;}
-  size_t n=f.write((const uint8_t*)&h,sizeof(h));f.close();
-  if(n==sizeof(h))annualLast=h.t;else annualErrors++;
+  size_t n=f.write((const uint8_t*)&rec,sizeof(rec));f.close();
+  if(n==sizeof(rec))annualLast=h.t;else annualErrors++;
  };
  for(size_t i=0;i<historyCount;i++){
   HistorySample p=historyAt(i);
   if(p.epoch<1700000000){prev=p;continue;}
   uint32_t hour=p.epoch/3600*3600;
   if(hour<=annualLast||hour>=complete){prev=p;continue;}
-  if(h.t!=hour){flush();h=AnnualHour{};h.t=hour;}
+  if(h.t!=hour){flush();rec=AnnualHourV2{};h.t=hour;}
   int16_t v[3]={p.outside10,p.room10,p.boiler10};
   for(int k=0;k<3;k++){
    if(v[k]<(k==0?-400:0)||v[k]>(k==0?600:k==1?450:1100))continue;
    if(!h.n[k])h.lo[k]=h.hi[k]=v[k];
    else {h.lo[k]=min(h.lo[k],v[k]);h.hi[k]=max(h.hi[k],v[k]);}
    h.sum[k]+=v[k];h.n[k]++;
+  }
+  int16_t cv[2]={p.flow10,p.return10};
+  for(int k=0;k<2;k++){
+   if(cv[k]<-200||cv[k]>1100)continue;
+   if(!rec.n[k])rec.lo[k]=rec.hi[k]=cv[k];
+   else {rec.lo[k]=min(rec.lo[k],cv[k]);rec.hi[k]=max(rec.hi[k],cv[k]);}
+   rec.sum[k]+=cv[k];rec.n[k]++;
   }
   if(prev.epoch&&p.epoch>prev.epoch&&p.epoch-prev.epoch<=900&&p.burnerSec>=prev.burnerSec){
    uint32_t dt=p.epoch-prev.epoch,ds=p.burnerSec-prev.burnerSec;
@@ -355,9 +377,11 @@ static void annualSend(){
  server.setContentLength(CONTENT_LENGTH_UNKNOWN);server.send(200,"application/json","");
  String chunk="[";bool first=true;
  for(uint32_t block=cutoff/ANNUAL_BLOCK;block<=now/ANNUAL_BLOCK;block++){
-  File f=LittleFS.open(annualPath(block).c_str(),"r");if(!f)continue;
-  AnnualHour h;
-  while(f.read((uint8_t*)&h,sizeof(h))==sizeof(h)){
+  for(int version=0;version<2;version++){
+  File f=LittleFS.open(annualPath(block,version==1).c_str(),"r");if(!f)continue;
+  AnnualHourV2 rec={}; AnnualHour &h=rec.base;
+  size_t recordSize=version?sizeof(rec):sizeof(h);
+  while(f.read((uint8_t*)&rec,recordSize)==recordSize){
    if(h.t<cutoff||h.t>now)continue;
    String item=String(first?"":",")+"{\"t\":"+String(h.t)+",\"burn\":"+String(h.burn)+",\"covered\":"+String(h.covered);
    const char* keys[3]={"a","r","b"};
@@ -366,20 +390,32 @@ static void annualSend(){
     item+=",\""+String(keys[k])+"lo\":"+(h.n[k]?String(h.lo[k]/10.f,1):String("null"));
     item+=",\""+String(keys[k])+"hi\":"+(h.n[k]?String(h.hi[k]/10.f,1):String("null"));
    }
+   if(version){
+    const char* keys2[2]={"v","rl"};
+    for(int k=0;k<2;k++){
+     item+=",\""+String(keys2[k])+"\":"+(rec.n[k]?String(rec.sum[k]/(10.f*rec.n[k]),1):String("null"));
+     item+=",\""+String(keys2[k])+"lo\":"+(rec.n[k]?String(rec.lo[k]/10.f,1):String("null"));
+     item+=",\""+String(keys2[k])+"hi\":"+(rec.n[k]?String(rec.hi[k]/10.f,1):String("null"));
+    }
+   }
    item+="}";first=false;
    if(chunk.length()+item.length()>1800){server.sendContent(chunk);chunk="";}
    chunk+=item;
   }
   f.close();
+  }
  }
  chunk+="]";server.sendContent(chunk);server.sendContent("");
 }
 
+static int16_t historyTemp(float v){return isfinite(v)?(int16_t)lroundf(v*10):INT16_MIN;}
+static String historyTempJson(int16_t v){return v==INT16_MIN?String("null"):String(v/10.f,1);}
+static String historyTempCsv(int16_t v){return v==INT16_MIN?String(""):String(v/10.f,1);}
 static void historySample(){
 time_t t=time(nullptr);
   HistorySample h={t>1700000000?(uint32_t)t:0,(uint32_t)(millis()/1000),
-    (int16_t)lroundf(outsideTemp*10),(int16_t)lroundf(roomTemp*10),(int16_t)lroundf(boilerTemp*10),
-(uint8_t)((burnerDemand?1:0)|(pumpDemand?2:0)|(simulationRunning?4:0)),burnerStarts,burnerSeconds,pumpSeconds};
+    historyTemp(outsideTemp),historyTemp(roomTemp),historyTemp(boilerTemp),
+(uint8_t)((burnerDemand?1:0)|(pumpDemand?2:0)|(simulationRunning?4:0)),burnerStarts,burnerSeconds,pumpSeconds,historyTemp(flowTemp),historyTemp(returnTemp)};
 historyInsert(h);
 annualCollect((uint32_t)t);
 if(!historyFS)return;
@@ -387,7 +423,7 @@ File f=LittleFS.open(HISTORY_FILE,"a");
 if(!f){historyWriteErrors++;
   return;
   }
-size_t n=f.printf("%lu,%lu,%d,%d,%d,%u,%lu,%lu,%lu\n",(unsigned long)h.epoch,(unsigned long)h.uptime,(int)h.outside10,(int)h.room10,(int)h.boiler10,(unsigned)h.flags,(unsigned long)h.starts,(unsigned long)h.burnerSec,(unsigned long)h.pumpSec);
+size_t n=f.printf("%lu,%lu,%d,%d,%d,%u,%lu,%lu,%lu,%d,%d\n",(unsigned long)h.epoch,(unsigned long)h.uptime,(int)h.outside10,(int)h.room10,(int)h.boiler10,(unsigned)h.flags,(unsigned long)h.starts,(unsigned long)h.burnerSec,(unsigned long)h.pumpSec,(int)h.flow10,(int)h.return10);
 f.close();
   if(n>0)historyWrites++;
   else historyWriteErrors++;
@@ -399,7 +435,7 @@ File check=LittleFS.open(HISTORY_FILE,"r");
     if(size>180000){
 File out=LittleFS.open("/history.tmp","w");
 if(out){for(size_t i=0;i<historyCount;i++){HistorySample x=historyAt(i);
-      out.printf("%lu,%lu,%d,%d,%d,%u,%lu,%lu,%lu\n",(unsigned long)x.epoch,(unsigned long)x.uptime,(int)x.outside10,(int)x.room10,(int)x.boiler10,(unsigned)x.flags,(unsigned long)x.starts,(unsigned long)x.burnerSec,(unsigned long)x.pumpSec);
+      out.printf("%lu,%lu,%d,%d,%d,%u,%lu,%lu,%lu,%d,%d\n",(unsigned long)x.epoch,(unsigned long)x.uptime,(int)x.outside10,(int)x.room10,(int)x.boiler10,(unsigned)x.flags,(unsigned long)x.starts,(unsigned long)x.burnerSec,(unsigned long)x.pumpSec,(int)x.flow10,(int)x.return10);
       }out.close();
       LittleFS.remove(HISTORY_FILE);
       LittleFS.rename("/history.tmp",HISTORY_FILE);
@@ -432,8 +468,8 @@ static void historySendJson(){
       (nowUp>=h.uptime && nowUp-h.uptime<=(uint32_t)hours*3600);
     if(!recent)continue;
     String item=String(first?"":",")+"{\"t\":"+String(h.epoch)+",\"u\":"+String(h.uptime)+
-      ",\"a\":"+String(h.outside10/10.f,1)+",\"r\":"+String(h.room10/10.f,1)+
-      ",\"b\":"+String(h.boiler10/10.f,1)+",\"burner\":"+String((h.flags&1)?1:0)+
+      ",\"a\":"+historyTempJson(h.outside10)+",\"r\":"+historyTempJson(h.room10)+
+      ",\"b\":"+historyTempJson(h.boiler10)+",\"v\":"+historyTempJson(h.flow10)+",\"rl\":"+historyTempJson(h.return10)+",\"burner\":"+String((h.flags&1)?1:0)+
       ",\"pump\":"+String((h.flags&2)?1:0)+",\"burnerSec\":"+String(h.burnerSec)+"}";
     if(chunk.length()+item.length()>1800 && chunk.length()){
       server.sendContent(chunk);
@@ -452,14 +488,14 @@ static void historyCsv(){
   server.send(200,"text/csv; charset=utf-8","");
   String chunk;
   chunk.reserve(2048);
-  chunk="epoch_utc,uptime_s,aussen_C,raum_C,kessel_C,brenner_sim,pumpe_sim,starts_sim,brennersekunden_sim,pumpensekunden_sim\n";
+  chunk="epoch_utc,uptime_s,aussen_C,raum_C,kessel_C,brenner_sim,pumpe_sim,starts_sim,brennersekunden_sim,pumpensekunden_sim,vorlauf_C,ruecklauf_C\n";
   for(size_t i=0;i<historyCount;i++){
     HistorySample h=historyAt(i);
     String line=String(h.epoch)+","+String(h.uptime)+","+
-      String(h.outside10/10.f,1)+","+String(h.room10/10.f,1)+","+
-      String(h.boiler10/10.f,1)+","+String((h.flags&1)?1:0)+","+
+      historyTempCsv(h.outside10)+","+historyTempCsv(h.room10)+","+
+      historyTempCsv(h.boiler10)+","+String((h.flags&1)?1:0)+","+
       String((h.flags&2)?1:0)+","+String(h.starts)+","+
-      String(h.burnerSec)+","+String(h.pumpSec)+"\n";
+      String(h.burnerSec)+","+String(h.pumpSec)+","+historyTempCsv(h.flow10)+","+historyTempCsv(h.return10)+"\n";
     if(chunk.length()+line.length()>1800 && chunk.length()){
       server.sendContent(chunk);
       chunk="";
@@ -650,8 +686,16 @@ uint32_t duration=(uint32_t)pumpOverrunSeconds*1000UL;
 return elapsed>=duration?0:(duration-elapsed+999)/1000;
 }
 static const char* pumpReason(){
-if(!pumpDemand)return "Kein Heizbedarf";
-if(pumpMode==1)return "Handbetrieb";
+if(!pumpDemand){
+ if(!simulationRunning)return "Regelung gesperrt";
+ if(manualMode)return "Manuelle Pumpenanforderung AUS";
+ if(pumpMode==2)return "Pumpe dauerhaft AUS";
+ if(!automatic)return "Automatik ausgeschaltet";
+ if(pumpSummerLock)return "Sommerabschaltung";
+ return "Kein Heizbedarf / keine Freigabe";
+}
+if(manualMode)return "Manuelle Pumpenanforderung EIN";
+if(pumpMode==1)return "Pumpe dauerhaft EIN";
 if(pumpFrostRequest)return "Frostschutz";
 if(pumpHeatRequest)return "Witterungsgeführter Heizbetrieb";
 if(pumpOverrunRemaining()>0)return "Pumpennachlauf";
@@ -718,7 +762,10 @@ static constexpr uint8_t ADS_ADDRESS=0x48;
 struct SensorReading { float volts=NAN, ohms=NAN, temp=NAN;
 bool valid=false;
 };
-SensorReading sensor[3];
+SensorReading sensor[5];
+static Adafruit_ADS1115 adsCircuit;
+static bool circuitAdcReady=false;
+static uint8_t circuitFaultPrevious=255;
 static constexpr float DIVIDER_R=NTC_DIVIDER_R;
 static constexpr float SENSOR_VDD=3.3f;
 static constexpr float TEMP_BETA[3]={NTC_A0_BETA,NTC_A1_BETA,NTC_A2_BETA};
@@ -727,11 +774,11 @@ static constexpr float TEMP_R25[3]={NTC_A0_R25,NTC_A1_R25,NTC_A2_R25};
 uint32_t lastSensorPoll=0;
 // Individuelle gleitende Mittelung. Messzyklus ca. 1,5 s; 0 = Rohwert.
 static constexpr uint16_t TEMP_FILTER_CAPACITY=1200; // 30 min bei 1,5 s
-uint16_t tempFilterSeconds[3]={300,120,20};
-float tempSamples[3][TEMP_FILTER_CAPACITY]={};
-float rawTemperature[3]={NAN,NAN,NAN};
-uint16_t tempSampleCount[3]={},tempSampleNext[3]={};
-float tempSampleSum[3]={};
+uint16_t tempFilterSeconds[5]={300,120,20,20,20};
+float tempSamples[5][TEMP_FILTER_CAPACITY]={};
+float rawTemperature[5]={NAN,NAN,NAN,NAN,NAN};
+uint16_t tempSampleCount[5]={},tempSampleNext[5]={};
+float tempSampleSum[5]={};
 static void clearTempFilter(uint8_t channel){
  tempSampleCount[channel]=0;tempSampleNext[channel]=0;tempSampleSum[channel]=0;
 }
@@ -771,10 +818,37 @@ if(adsReady){adsConfigure();
   }
 else Serial.println("ADS1115: nicht erreichbar, nur Simulation");
 }
+static bool circuitPing(){Wire.beginTransmission(0x49);return Wire.endTransmission()==0;}
+static void pollCircuitSensors(){
+ for(int i=3;i<5;i++){sensor[i]=SensorReading{};rawTemperature[i]=NAN;}
+ if(!circuitPing()){circuitAdcReady=false;}
+ else if(!circuitAdcReady){
+  circuitAdcReady=adsCircuit.begin(0x49,&Wire);
+  if(circuitAdcReady){adsCircuit.setGain(GAIN_ONE);adsCircuit.setDataRate(RATE_ADS1115_128SPS);}
+ }
+ for(int i=3;i<5;i++){
+  if(circuitAdcReady && circuitPing()){
+   auto &r=sensor[i];
+   r.volts=adsCircuit.computeVolts(adsCircuit.readADC_SingleEnded(i-3));
+   if(circuitPing()){
+    r.temp=circuitTemperature(r.volts);
+    if(isfinite(r.temp)){
+     r.ohms=10000.f*r.volts/(3.3f-r.volts);
+     r.valid=true;rawTemperature[i]=r.temp;r.temp=smoothTemperature(i,r.temp);
+    }
+   }else circuitAdcReady=false;
+  }
+  if(!sensor[i].valid)clearTempFilter(i);
+ }
+ uint8_t fault=(!sensor[3].valid?1:0)|(!sensor[4].valid?2:0);
+ if(fault!=circuitFaultPrevious){
+  eventLog("SENSOREN",String("Zusatzkreis: Vorlauf ")+(sensor[3].valid?"gueltig":"nicht verfuegbar")+", Ruecklauf "+(sensor[4].valid?"gueltig":"nicht verfuegbar"));
+  circuitFaultPrevious=fault;
+ }
+}
 void pollSensors(){
   // Ungueltige Werte niemals als gemessene Temperaturen ausgeben.
-for(auto &v:sensor)v=SensorReading{};
-for(float &t:rawTemperature)t=NAN;
+for(int i=0;i<3;i++){sensor[i]=SensorReading{};rawTemperature[i]=NAN;}
   if(!adsPing()){
 adsErrorCount++;
 adsReady=false;
@@ -819,12 +893,16 @@ bool applyPotiTemperatures(){
   outsideTemp = inputMode==0 ? virtualOutside : (sensor[0].valid ? sensor[0].temp : NAN);
   roomTemp = inputMode==0 ? virtualRoom : roomSource.selected(sensor[1].valid ? sensor[1].temp : NAN);
   boilerTemp = inputMode==0 ? virtualBoiler : (sensor[2].valid ? sensor[2].temp : NAN);
+  flowTemp=inputMode==1&&sensor[3].valid?sensor[3].temp:NAN;
+  returnTemp=inputMode==1&&sensor[4].valid?sensor[4].temp:NAN;
   // Der Raumfuehler ist fuer die witterungsgefuehrte Brennerfreigabe optional.
   return inputMode==0 || (sensor[0].valid && sensor[2].valid && isfinite(outsideTemp) && isfinite(boilerTemp));
 }
 String sensorJson(){
-String out="{\"connected\":"+String(adsReady?"true":"false")+",\"calibrated\":false,\"i2cErrors\":"+String(adsErrorCount)+",\"recoveries\":"+String(adsRecoveryCount)+",\"goodPolls\":"+String(adsGoodPolls)+",\"channels\":[";
-  for(int i=0;i<3;i++){
+String out="{\"connected\":"+String(adsReady?"true":"false")+",\"calibrated\":false,\"i2cErrors\":"+String(adsErrorCount)+",\"recoveries\":"+String(adsRecoveryCount)+",\"goodPolls\":"+String(adsGoodPolls);
+  out+=",\"circuitConnected\":"+String(circuitAdcReady?"true":"false");
+  out+=",\"channels\":[";
+  for(int i=0;i<5;i++){
 if(i)out+=",";
 out+="{\"valid\":"+String(sensor[i].valid?"true":"false");
 out+=",\"volts\":"+(isfinite(sensor[i].volts)?String(sensor[i].volts,4):String("null"));
@@ -1064,14 +1142,44 @@ String slopeTestJson(){
  ",\"savedSlope\":"+String(slope,2)+
  ",\"reason\":\""+slopeTestStopReason+"\"}";
 }
-float desiredBoiler() {
-  // Vorlaeufige, begrenzte Test-Heizkurve; spaeter kalibrieren.
-if (!isfinite(outsideTemp)) return NAN;
-float setpoint = targetRoom + slope * (targetRoom-outsideTemp) + curveLevel;
+float curveSetpoint(float outside) {
+if (!isfinite(outside)) return NAN;
+float setpoint = targetRoom + slope * (targetRoom-outside) + curveLevel;
 if(slopeTestActive)setpoint+=slopeTestOffset;
 return constrain(setpoint, 25.0f, 70.0f);
 }
+float desiredBoiler(){return curveSetpoint(outsideTemp);}
 static String jsonFloat(float v, unsigned decimals=1) { return isfinite(v) ? String(v,decimals) : String("null"); }
+static float mixerTarget(){
+ const float target=desiredBoiler();
+ return isfinite(target)?fminf(target,mixer.maxTarget):NAN;
+}
+static bool mixerValid(){
+ return !relayOtaInProgress && inputMode==1 && simulationRunning && pumpDemand &&
+        sensor[0].valid && sensor[2].valid && isfinite(rawTemperature[2]) && rawTemperature[2]<75.f &&
+        circuitAdcReady && sensor[3].valid && sensor[4].valid && isfinite(flowTemp) && isfinite(returnTemp);
+}
+static const char* mixerModeName(){
+ return mixer.mode==MixerPreview::Mode::Off?"Aus":mixer.mode==MixerPreview::Mode::Auto?"Automatik-Vorschau":"Manuelle Vorschau";
+}
+static const char* mixerDirectionName(){
+ return mixer.direction==MixerDirection::Open?"AUF":mixer.direction==MixerDirection::Close?"ZU":"STOPP";
+}
+static void mixerStop(){mixer.setMode(MixerPreview::Mode::Off,millis());}
+static void mixerTick(){
+ mixer.tick(millis(),mixerValid(),mixerTarget(),flowTemp);
+}
+static void saveMixer(){
+ prefs.putFloat("mixBand",mixer.deadband);prefs.putFloat("mixMax",mixer.maxTarget);
+ prefs.putUInt("mixPulse",mixer.pulseMs);prefs.putUInt("mixPause",mixer.pauseMs);
+}
+static String mixerJson(){
+ return String("{\"mode\":\"")+mixerModeName()+"\",\"direction\":\""+mixerDirectionName()+
+ "\",\"valid\":"+(mixerValid()?"true":"false")+",\"target\":"+jsonFloat(mixerTarget())+
+ ",\"deadband\":"+String(mixer.deadband,1)+",\"maxTarget\":"+String(mixer.maxTarget,1)+
+ ",\"pulseMs\":"+String(mixer.pulseMs)+",\"pauseMs\":"+String(mixer.pauseMs)+
+ ",\"outputsEnabled\":false,\"openPin\":2,\"closePin\":3}";
+}
 String burnerBlockReason(){
  if(!sensor[0].valid && !sensor[2].valid)return "Sensorfehler A0 und A2";
  if(!sensor[0].valid)return "Sensorfehler A0 (Aussen)";
@@ -1087,7 +1195,7 @@ String burnerBlockReason(){
 }
 String json() {
   String s="{\"version\":\"" HEATCONTROL_VERSION "\",\"build\":\"" HEATCONTROL_BUILD_NUMBER "\",\"git\":\"" HEATCONTROL_GIT_SHA "\",\"inputMode\":"+String(inputMode)+",\"potiReady\":"+String(inputMode==1 && sensor[0].valid && sensor[2].valid?"true":"false")+",\"outside\":"+jsonFloat(outsideTemp,1)+",\"room\":"+jsonFloat(roomTemp,1)+
-    ",\"boiler\":"+jsonFloat(boilerTemp,1)+",\"setpoint\":"+jsonFloat(desiredBoiler(),1)+
+    ",\"boiler\":"+jsonFloat(boilerTemp,1)+",\"flow\":"+jsonFloat(flowTemp)+",\"return\":"+jsonFloat(returnTemp)+",\"deltaT\":"+jsonFloat(flowTemp-returnTemp)+",\"mixer\":"+mixerJson()+",\"setpoint\":"+jsonFloat(desiredBoiler(),1)+",\"curveTestOffset\":"+String(slopeTestActive?slopeTestOffset:0.f,1)+
     ",\"slope\":"+String(slope,2)+",\"curveLevel\":"+String(curveLevel,1)+",\"targetRoom\":"+String(targetRoom,1)+
     ",\"scheduleEnabled\":"+String(scheduleEnabled?"true":"false")+
     ",\"holidayActive\":"+String(holidayActive?"true":"false")+
@@ -1133,23 +1241,57 @@ return s;
 static lv_obj_t *statusLabel=nullptr,*tempLabel=nullptr,*curveLabel=nullptr,*modeLabel=nullptr,*statsLabel=nullptr;
 static lv_obj_t *curveLine=nullptr,*marker=nullptr,*graphLabel=nullptr;
 static lv_obj_t *boilerLine=nullptr,*targetLine=nullptr;
-static lv_obj_t *pages[4]={};
+enum ScreenPage { Overview, Curve, Schedule, Holiday, Mixer, Pump, Tank, Stats, Sensors, Events, Optimization, System, Menu, PageCount };
+static const char* pageNames[PageCount]={"Uebersicht","Heizkurve","Schaltuhr","Urlaub","Mischer","Pumpe","Oeltank","Statistik","Sensoren","Ereignisse","Optimierung","System","Menue"};
+static lv_obj_t *pages[PageCount]={},*pageTitle=nullptr,*pageInfo[PageCount]={};
+static lv_obj_t *temperatureTiles[6]={};
+static uint8_t lcdSensorSelection=0;
+
 static int activeTab=0;
 static lv_obj_t *schedInfo=nullptr,*holidayInfo=nullptr,*overviewInfo=nullptr,*touchFeedback=nullptr;
 static lv_obj_t *scheduleFeedback=nullptr,*holidayFeedback=nullptr;
 static uint32_t feedbackUntil=0;
 static void refreshDisplay();
+static void setOperatingMode(bool hand){
+ manualMode=hand;automatic=!hand;manualBurner=false;manualPump=false;
+ setVirtualBurner(false);pumpDemand=false;
+}
+static bool setManualRequests(bool burner,bool pump){
+ if(!manualMode)return false;
+ const bool ok=inputMode==1&&sensor[0].valid&&sensor[2].valid&&isfinite(boilerTemp)&&boilerTemp<75.f&&isfinite(rawTemperature[2])&&rawTemperature[2]<75.f&&simulationRunning;
+ manualBurner=burner&&ok;manualPump=pump||manualBurner;
+ if(manualBurner&&sensorFaultLatched){sensorFaultLatched=false;eventLog("STOERUNG","Manuelle Brenneranforderung nach gueltigen Sensorwerten erneut freigegeben");}
+ return !burner||manualBurner;
+}
+static String changeRegulation(bool start){
+ if(!start){
+  simulationRunning=false;mixerStop();setVirtualBurner(false);pumpDemand=false;manualBurner=false;manualPump=false;
+  relayOff();relayUpdate();eventLog("FREIGABE","Regelung manuell gestoppt");return "";
+ }
+ if(inputMode!=1)return "Start nur mit realen Sensoren";
+ if(!sensor[0].valid||!isfinite(outsideTemp)||!sensor[2].valid||!isfinite(boilerTemp)||boilerTemp>=75.f||!isfinite(rawTemperature[2])||rawTemperature[2]>=75.f)
+  return "Start gesperrt: Aussen-/Kesselsensor oder Kesselgrenzwert pruefen";
+ if(!clockValid&&(scheduleEnabled||holidayEnabled))return "Start gesperrt: Uhrzeit fuer Schaltprogramm fehlt";
+ manualBurner=false;manualPump=false;sensorFaultLatched=false;simulationRunning=true;
+ eventLog("FREIGABE","Regelung manuell freigegeben");return "";
+}
+static lv_obj_t* regulationButtonLabel=nullptr;
+static void lcdRegulationToggle(lv_event_t *){
+ String error=changeRegulation(!simulationRunning);
+ feedbackUntil=millis()+3500;
+ if(touchFeedback)lv_label_set_text(touchFeedback,error.length()?error.c_str():"Regelung umgeschaltet");
+ refreshDisplay();
+}
 static void touchManualMode(lv_event_t *e){
  bool hand=(intptr_t)lv_event_get_user_data(e)==1;
- manualMode=hand;automatic=!hand;manualBurner=false;manualPump=false;
- eventLog("BETRIEB",hand?"Touch: Handbetrieb":"Touch: Automatikbetrieb");
+ setOperatingMode(hand);
+ eventLog("BETRIEB",hand?"Touch: Manuelle Steuerung":"Touch: Automatikbetrieb");
  setVirtualBurner(false);pumpDemand=false;refreshDisplay();
 }
 static void touchManualOutputs(lv_event_t *e){
- if(!manualMode)return;
+ if(!manualMode){eventLog("BEDIENUNG","Manuelle Steuerung nicht aktiv");return;}
  intptr_t action=(intptr_t)lv_event_get_user_data(e);
- manualBurner=action==1 && sensor[0].valid && (inputMode==0 || sensor[2].valid) && isfinite(boilerTemp) && boilerTemp<75.0f && (inputMode==0 || (isfinite(rawTemperature[2]) && rawTemperature[2]<75.0f));manualPump=action==1 || action==2;
- if(manualBurner && sensorFaultLatched){sensorFaultLatched=false;eventLog("STOERUNG","Hand-Brenner nach gueltigen Sensorwerten erneut freigegeben");}
+ if(!setManualRequests(action==1,action==1||action==2)){eventLog("BEDIENUNG","Brenneranforderung abgelehnt");return;}
  eventLog("BEDIENUNG",String("Touch: Brenner ")+(manualBurner?"EIN":"AUS")+", Pumpe "+(manualPump?"EIN":"AUS"));
  refreshDisplay();
 }
@@ -1161,10 +1303,11 @@ if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Auswahl / Einstellung ue
 if(holidayFeedback)lv_label_set_text(holidayFeedback,"Einstellung uebernommen");
 refreshDisplay();
 }
-static void selectTab(int index){activeTab=index;
-for(int i=0;i<4;i++)if(pages[i])lv_obj_set_hidden(pages[i],i!=index);
+static void selectTab(int index){if(index<0||index>=PageCount)return;activeTab=index;
+for(int i=0;i<PageCount;i++)if(pages[i])lv_obj_set_hidden(pages[i],i!=index);
+if(pageTitle)lv_label_set_text(pageTitle,pageNames[index]);
 }
-static void tabClick(lv_event_t *e){selectTab((int)(intptr_t)lv_event_get_user_data(e));
+static void tabClick(lv_event_t *e){selectTab((int)(intptr_t)lv_event_get_user_data(e));refreshDisplay();
 }
 static void nextDay(lv_event_t *e){selectedDay=(selectedDay+7+(int)(intptr_t)lv_event_get_user_data(e))%7;
 }
@@ -1252,7 +1395,7 @@ static lv_point_precise_t boilerPoints[2], targetPoints[2];
 static lv_point_precise_t curvePoints[16];
 static constexpr int GX=42,GY=12,GW=390,GH=90;
 static float graphSetpoint(float outside) {
-return constrain(targetRoom+slope*(targetRoom-outside),25.0f,75.0f);
+return curveSetpoint(outside);
 }
 static int graphX(float t){return GX+(int)((t+20.0f)/45.0f*GW);
 }
@@ -1260,11 +1403,11 @@ static int graphY(float t){return GY+GH-(int)((t-20.0f)/60.0f*GH);
 }
 static void adjustOutside(lv_event_t *e){
 intptr_t d=(intptr_t)lv_event_get_user_data(e);
-outsideTemp=constrain(outsideTemp+(float)d,-30.0f,45.0f);
+if(inputMode==0){virtualOutside=constrain(virtualOutside+(float)d,-30.0f,45.0f);applyPotiTemperatures();}
 }
 static void adjustBoiler(lv_event_t *e){
 intptr_t d=(intptr_t)lv_event_get_user_data(e);
-boilerTemp=constrain(boilerTemp+(float)d,0.0f,110.0f);
+if(inputMode==0){virtualBoiler=constrain(virtualBoiler+(float)d,0.0f,110.0f);applyPotiTemperatures();}
 }
 static void adjustSlope(lv_event_t *e){
 intptr_t direction=(intptr_t)lv_event_get_user_data(e);
@@ -1276,8 +1419,45 @@ intptr_t d=(intptr_t)lv_event_get_user_data(e);
 hysteresis=roundf(constrain(hysteresis+0.5f*(float)d,2.0f,15.0f)*2.0f)/2.0f;
 prefs.putFloat("hyst",hysteresis);
 }
-static void toggleSimulation(lv_event_t *){
+static void adjustLevel(lv_event_t *e){
+ curveLevel=constrain(curveLevel+0.5f*(intptr_t)lv_event_get_user_data(e),-15.f,15.f);
+ prefs.putFloat("curveLevel",curveLevel);
 }
+static void lcdMixerCommand(lv_event_t *e){
+ int cmd=(int)(intptr_t)lv_event_get_user_data(e);uint32_t now=millis();
+ if(cmd==0)mixerStop();
+ else if(cmd==1)mixer.setMode(MixerPreview::Mode::Auto,now);
+ else if(cmd==2)mixer.setMode(MixerPreview::Mode::Manual,now);
+ else if(cmd==3)mixer.stop(now);
+ else mixer.manual(cmd==4?MixerDirection::Open:MixerDirection::Close,now,mixerValid());
+}
+static void lcdMixerSetting(lv_event_t *e){
+ int cmd=(int)(intptr_t)lv_event_get_user_data(e),d=cmd>0?1:-1;
+ mixer.stop(millis());
+ if(abs(cmd)==1)mixer.deadband=constrain(mixer.deadband+d*0.5f,0.5f,5.f);
+ if(abs(cmd)==2)mixer.maxTarget=constrain(mixer.maxTarget+d*1.f,25.f,70.f);
+ if(abs(cmd)==3)mixer.pulseMs=constrain((int)mixer.pulseMs+d*500,500,5000);
+ if(abs(cmd)==4)mixer.pauseMs=constrain((int)mixer.pauseMs+d*5000,5000,60000);
+ saveMixer();
+}
+static void lcdPumpSetting(lv_event_t *e){
+ int cmd=(int)(intptr_t)lv_event_get_user_data(e),d=cmd>0?1:-1;
+ if(abs(cmd)==1)pumpMode=(pumpMode+1)%3;
+ if(abs(cmd)==2)pumpOverrunSeconds=constrain((int)pumpOverrunSeconds+d*15,0,1800);
+ if(abs(cmd)==3)summerCutoffC=constrain(summerCutoffC+d*0.5f,10.f,30.f);
+ if(abs(cmd)==4)frostThresholdC=constrain(frostThresholdC+d*0.5f,-10.f,10.f);
+ prefs.putUChar("pumpMode",pumpMode);prefs.putUInt("pumpRun",pumpOverrunSeconds);
+ prefs.putFloat("pumpSummer",summerCutoffC);prefs.putFloat("pumpFrost",frostThresholdC);
+}
+static void lcdSensorSetting(lv_event_t *e){
+ int cmd=(int)(intptr_t)lv_event_get_user_data(e);
+ if(!cmd){lcdSensorSelection=(lcdSensorSelection+1)%5;return;}
+ const int maximum[]={1800,900,120,120,120};
+ uint8_t i=lcdSensorSelection;
+ tempFilterSeconds[i]=constrain((int)tempFilterSeconds[i]+cmd*5,0,maximum[i]);
+ clearTempFilter(i);prefs.putUInt((String("flt")+i).c_str(),tempFilterSeconds[i]);
+}
+
 static lv_obj_t* makeLabel(lv_obj_t *parent,const char *value,int x,int y){
 lv_obj_t *o=lv_label_create(parent);
   lv_label_set_text(o,value);
@@ -1287,16 +1467,19 @@ lv_obj_set_style_text_opa(o,LV_OPA_COVER,0);
 lv_obj_set_style_text_font(o,&lv_font_montserrat_14,0);
 return o;
 }
-static void makeButton(lv_obj_t *parent,const char *label,int x,int y,int w,
+static lv_obj_t* makeButton(lv_obj_t *parent,const char *label,int x,int y,int w,
                        lv_event_cb_t callback,intptr_t arg){
 lv_obj_t *b=lv_btn_create(parent);
-  lv_obj_set_size(b,w,34);
+  lv_obj_set_size(b,w,32);
+  lv_obj_set_style_bg_color(b,lv_color_hex(0x285574),0);
+  lv_obj_set_style_text_font(b,&lv_font_montserrat_14,0);
   lv_obj_set_pos(b,x,y);
 lv_obj_add_event_cb(b,callback,LV_EVENT_CLICKED,(void*)arg);
-lv_obj_add_event_cb(b,touchAck,LV_EVENT_CLICKED,nullptr);
+if(callback!=tabClick && callback!=lcdMixerCommand && callback!=lcdRegulationToggle && callback!=touchManualOutputs)lv_obj_add_event_cb(b,touchAck,LV_EVENT_CLICKED,nullptr);
 lv_obj_t *l=lv_label_create(b);
   lv_label_set_text(l,label);
   lv_obj_center(l);
+  return l;
 }
 // Touch-Kalibrierung auf Basis der bereits vom Smartdisplay-Treiber gelieferten
 // Koordinaten. Drei Punkte ergeben eine affine Korrektur (auch Achsentausch).
@@ -1317,6 +1500,11 @@ static void lcdIdleTick(){
  if(lcdTimeoutSec && !lcdSleeping && (uint32_t)(millis()-lcdLastTouchMs)>=(uint32_t)lcdTimeoutSec*1000UL){
   lcdSleeping=true;lcdApplyBrightness();
  }
+}
+static void lcdDisplaySetting(lv_event_t *e){
+ int cmd=(int)(intptr_t)lv_event_get_user_data(e);
+ if(abs(cmd)==1){lcdBrightness=constrain((int)lcdBrightness+(cmd>0?5:-5),10,100);prefs.putUChar("lcdBright",lcdBrightness);lcdApplyBrightness();}
+ if(abs(cmd)==2){lcdTimeoutSec=constrain((int)lcdTimeoutSec+(cmd>0?15:-15),0,3600);prefs.putUInt("lcdTimeout",lcdTimeoutSec);}
 }
 static lv_indev_t *calIndev=nullptr;
 static lv_indev_read_cb_t originalTouchRead=nullptr;
@@ -1467,7 +1655,7 @@ lv_obj_set_style_bg_color(screen,lv_color_hex(0x142434),0);
 lv_obj_set_style_text_color(screen,lv_color_hex(0xFFFFFF),0);
 // Globaler Fussbereich, auf allen vier LCD-Tabs sichtbar.
 lv_obj_t *brand=lv_label_create(screen);
-lv_label_set_text(brand,"HeatControl by HK 2026 | Version " HEATCONTROL_VERSION " | Build " HEATCONTROL_BUILD_NUMBER " | Git " HEATCONTROL_GIT_SHA);
+lv_label_set_text(brand,"HeatControl by HK 2026 | v" HEATCONTROL_VERSION " | Git " HEATCONTROL_GIT_SHA);
 lv_obj_set_style_text_font(brand,&lv_font_montserrat_14,0);
 lv_obj_set_style_text_color(brand,lv_color_hex(0xC9D8E8),0);
 lv_obj_set_style_bg_color(brand,lv_color_hex(0x142434),0);
@@ -1476,8 +1664,10 @@ lv_obj_set_style_pad_left(brand,6,0);
 lv_obj_set_style_pad_right(brand,6,0);
 lv_obj_set_pos(brand,0,252);
 lv_obj_set_size(brand,480,20);
-const char *tabs[]={"Uebersicht","Heizkurve","Schaltuhr","Urlaub"};
-  for(int i=0;i<4;i++){
+makeButton(screen,"Menue",4,0,88,tabClick,Menu);
+pageTitle=makeLabel(screen,pageNames[Overview],106,8);
+makeButton(screen,"Uebersicht",360,0,116,tabClick,Overview);
+for(int i=0;i<PageCount;i++){
 pages[i]=lv_obj_create(screen);
     lv_obj_set_pos(pages[i],0,32);
     lv_obj_set_size(pages[i],480,220);
@@ -1489,13 +1679,17 @@ lv_obj_set_style_pad_all(pages[i],0,0);
 lv_obj_set_style_text_color(pages[i],lv_color_hex(0xFFFFFF),0);
 lv_obj_set_style_text_opa(pages[i],LV_OPA_COVER,0);
 lv_obj_set_style_text_font(pages[i],&lv_font_montserrat_14,0);
-makeButton(screen,tabs[i],i*120,0,118,tabClick,i);
+if(i!=Overview&&i!=Curve&&i!=Schedule&&i!=Holiday&&i!=Menu){
+ pageInfo[i]=makeLabel(pages[i],"",10,6);
+ lv_obj_set_width(pageInfo[i],460);lv_label_set_long_mode(pageInfo[i],LV_LABEL_LONG_WRAP);
+}
+
   }
 lv_obj_t *root=pages[1];
 lv_obj_set_style_bg_color(root,lv_color_hex(0x142434),0);
 lv_obj_set_style_text_color(root,lv_color_hex(0xFFFFFF),0);
 
-makeLabel(root,"75",8,7);
+makeLabel(root,"80",8,7);
   makeLabel(root,"20",8,92); // Unterer Wert der Kesseltemperatur-Y-Achse
   // Aussentemperatur-X-Achse: unmittelbar unter dem Diagramm, links -20, rechts +25.
   makeLabel(root,"-20",GX,GH+GY+3);
@@ -1523,30 +1717,36 @@ lv_obj_set_style_border_width(marker,0,0);
 graphLabel=makeLabel(root,"",10,123);
 tempLabel=makeLabel(root,"",10,140);
 curveLabel=makeLabel(root,"",10,157);
-statusLabel=makeLabel(root,"",10,174);
-modeLabel=makeLabel(root,"",335,174);
-statsLabel=makeLabel(root,"",10,190);
-makeButton(root,"A -",5,206,72,adjustOutside,-1);
-makeButton(root,"A +",84,206,72,adjustOutside,1);
-makeButton(root,"K -",163,206,72,adjustBoiler,-1);
-makeButton(root,"K +",242,206,72,adjustBoiler,1);
-makeButton(root,"S -",321,206,72,adjustSlope,-1);
-makeButton(root,"S +",400,206,72,adjustSlope,1);
+statusLabel=makeLabel(root,"",10,222);
+modeLabel=makeLabel(root,"",290,222);
+statsLabel=makeLabel(root,"",10,240);
+makeButton(root,"Steil -",4,184,76,adjustSlope,-1);
+makeButton(root,"Steil +",83,184,76,adjustSlope,1);
+makeButton(root,"Niv -",162,184,76,adjustLevel,-1);
+makeButton(root,"Niv +",241,184,76,adjustLevel,1);
+makeButton(root,"Hyst -",320,184,76,adjustHysteresis,-1);
+makeButton(root,"Hyst +",399,184,76,adjustHysteresis,1);
+
 
 
 lv_obj_t *overview=pages[0];
-makeLabel(overview,"HEATCONTROL - UEBERSICHT",10,2);
-overviewInfo=makeLabel(overview,"",10,22);
-lv_obj_set_width(overviewInfo,460);
-  lv_label_set_long_mode(overviewInfo,LV_LABEL_LONG_WRAP);
-lv_obj_set_style_text_font(overviewInfo,&lv_font_montserrat_14,0);
-makeButton(overview,"Automatik",10,152,145,touchManualMode,0);
-makeButton(overview,"Handbetrieb",166,152,145,touchManualMode,1);
-
-makeButton(overview,"Brenner EIN",10,191,145,touchManualOutputs,1);
-makeButton(overview,"Brenner AUS",166,191,145,touchManualOutputs,2);
-makeButton(overview,"Alles AUS",322,191,145,touchManualOutputs,0);
-touchFeedback=makeLabel(overview,"",10,230);
+const char* tileNames[]={"Aussen","Raum","Kessel","Kessel-Soll","Vorlauf","Ruecklauf"};
+for(int i=0;i<6;i++){
+ lv_obj_t *tile=lv_obj_create(overview);
+ lv_obj_set_pos(tile,6+(i%3)*158,4+(i/3)*51);
+ lv_obj_set_size(tile,152,47);lv_obj_set_style_pad_all(tile,0,0);
+ lv_obj_set_style_bg_color(tile,lv_color_hex(0x20394d),0);
+ lv_obj_set_style_border_width(tile,0,0);lv_obj_set_scrollable(tile,false);
+ makeLabel(tile,tileNames[i],8,3);
+ temperatureTiles[i]=makeLabel(tile,"---",8,23);
+}
+overviewInfo=makeLabel(overview,"",8,108);
+lv_obj_set_width(overviewInfo,464);lv_label_set_long_mode(overviewInfo,LV_LABEL_LONG_WRAP);
+makeButton(overview,"Automatik",6,153,151,touchManualMode,0);
+makeButton(overview,"Manuell",164,153,151,touchManualMode,1);
+regulationButtonLabel=makeButton(overview,"Regelung AUS",322,153,151,lcdRegulationToggle,0);
+touchFeedback=makeLabel(overview,"",8,191);
+lv_obj_set_width(touchFeedback,464);lv_label_set_long_mode(touchFeedback,LV_LABEL_LONG_WRAP);
 lv_obj_t *schedule=pages[2];
 schedInfo=makeLabel(schedule,"",8,6);
 lv_obj_set_width(schedInfo,460);
@@ -1578,7 +1778,41 @@ makeButton(holiday,"Urlaub EIN/AUS",8,152,170,toggleHoliday,0);
 makeButton(holiday,"Temp -",188,152,110,adjustHolidayTemp,-1);
 makeButton(holiday,"Temp +",308,152,110,adjustHolidayTemp,1);
 holidayFeedback=makeLabel(holiday,"Bereit",8,201);
-selectTab(0);
+lv_obj_t *menu=pages[Menu];
+const int menuOrder[]={Overview,Curve,Mixer,Pump,Schedule,Holiday,Tank,Stats,Sensors,Events,Optimization,System};
+for(int i=0;i<12;i++)
+ makeButton(menu,pageNames[menuOrder[i]],5+(i%3)*158,8+(i/3)*49,151,tabClick,menuOrder[i]);
+lv_obj_t *mp=pages[Mixer];
+makeButton(mp,"Aus",5,93,110,lcdMixerCommand,0);
+makeButton(mp,"Auto-Vorschau",124,93,171,lcdMixerCommand,1);
+makeButton(mp,"Manuell",304,93,170,lcdMixerCommand,2);
+makeButton(mp,"AUF",5,131,150,lcdMixerCommand,4);
+makeButton(mp,"STOPP",164,131,150,lcdMixerCommand,3);
+makeButton(mp,"ZU",323,131,150,lcdMixerCommand,5);
+const char* mixLabels[]={"Band -","Band +","Max -","Max +","Impuls -","Impuls +","Pause -","Pause +"};
+for(int i=0;i<8;i++)makeButton(mp,mixLabels[i],5+(i%4)*119,170+(i/4)*38,113,lcdMixerSetting,(i%2?1:-1)*(i/2+1));
+lv_obj_t *pp=pages[Pump];
+makeButton(pp,"Pumpenmodus",6,94,152,lcdPumpSetting,1);
+makeButton(pp,"Nachlauf -",165,94,150,lcdPumpSetting,-2);
+makeButton(pp,"Nachlauf +",324,94,150,lcdPumpSetting,2);
+makeButton(pp,"Sommer -",6,132,113,lcdPumpSetting,-3);
+makeButton(pp,"Sommer +",124,132,113,lcdPumpSetting,3);
+makeButton(pp,"Frost -",242,132,113,lcdPumpSetting,-4);
+makeButton(pp,"Frost +",360,132,113,lcdPumpSetting,4);
+makeButton(pp,"Brenner+Pumpe EIN",6,170,230,touchManualOutputs,1);
+makeButton(pp,"Nur Pumpe EIN",242,170,232,touchManualOutputs,2);
+makeButton(pp,"Beide AUS",6,208,230,touchManualOutputs,0);
+lv_obj_t *sp=pages[Sensors];
+makeButton(sp,"Sensor waehlen",6,165,155,lcdSensorSetting,0);
+makeButton(sp,"Mittelung -5 s",165,165,150,lcdSensorSetting,-1);
+makeButton(sp,"Mittelung +5 s",324,165,150,lcdSensorSetting,1);
+lv_obj_t *sys=pages[System];
+makeButton(sys,"Licht -",6,92,113,lcdDisplaySetting,-1);
+makeButton(sys,"Licht +",124,92,113,lcdDisplaySetting,1);
+makeButton(sys,"Auszeit -",242,92,113,lcdDisplaySetting,-2);
+makeButton(sys,"Auszeit +",360,92,113,lcdDisplaySetting,2);
+makeButton(sys,"Touch kalibrieren",6,134,230,touchCalButton,0);
+selectTab(Overview);
 Serial.println("DISPLAY: LVGL objects created");
 }
 static void refreshDisplay(){
@@ -1609,7 +1843,7 @@ if(setpointValid){
   lv_obj_set_hidden(targetLine, false);
 } else lv_obj_set_hidden(targetLine, true);
 if(outsideValid && setpointValid){
-  lv_obj_set_pos(marker,graphX(outsideTemp)-5,graphY(setpoint)-5);
+  lv_obj_set_pos(marker,constrain(graphX(outsideTemp),GX,GX+GW)-5,graphY(setpoint)-5);
   lv_obj_set_hidden(marker, false);
 } else lv_obj_set_hidden(marker, true);
 // Display temperatures are held for 20 seconds; control uses fresh filtered readings.
@@ -1631,7 +1865,7 @@ snprintf(buffer,sizeof(buffer),"Aussen %s  ->  Soll %s",aText,sText);
 lv_label_set_text(graphLabel,buffer);
 snprintf(buffer,sizeof(buffer),"Raum %s    Kessel IST %s",rText,bText);
 lv_label_set_text(tempLabel,buffer);
-if(setpointValid) snprintf(buffer,sizeof(buffer),"Steilheit %.1f   Schaltschwellen %.1f / %.1f C",slope,setpoint-hysteresis/2,setpoint+hysteresis/2);
+if(setpointValid) snprintf(buffer,sizeof(buffer),"Steilheit %.1f | Niveau %.1f | Hyst %.1f K",slope,curveLevel,hysteresis);
 else snprintf(buffer,sizeof(buffer),"Steilheit %.1f   Schaltschwellen --- / --- C",slope);
 lv_label_set_text(curveLabel,buffer);
 snprintf(buffer,sizeof(buffer),"Brenner: %s   Pumpe: %s",burnerDemand?"EIN":"AUS",pumpDemand?"EIN":"AUS");
@@ -1643,38 +1877,66 @@ snprintf(buffer,sizeof(buffer),"Starts %lu  Laufzeit %lu:%02lu  Betrieb %lu:%02l
   (unsigned long)(simulationSeconds/60),(unsigned long)(simulationSeconds%60));
 lv_label_set_text(statsLabel,buffer);
   if(overviewInfo){
-struct tm t{};
-    bool valid=clockNow(t);
-    char stamp[32]="--:--";
-if(valid)strftime(stamp,sizeof(stamp),"%d.%m.%Y %H:%M",&t);
-    const String pumpText=manualMode?(pumpDemand?"Handbetrieb":"AUS"):pumpReason();
-const unsigned long overrun=(unsigned long)pumpOverrunRemaining();
-const unsigned long lock=(unsigned long)burnerLockRemaining();
-const char *fault=(!sensor[0].valid && !sensor[2].valid)?"A0+A2":(!sensor[0].valid?"A0":(!sensor[2].valid?"A2":(isfinite(boilerTemp)&&boilerTemp>=75.f?"KESSEL >=75 C":"OK")));
-snprintf(buffer,sizeof(buffer),
-"Uhr: %s  %s  Regelung: %s\n"
-"Aussen %s  Raum %s\n"
-"Kessel %s  Soll %s  S %.1f\n"
-"Brenner %s  Sperre %lu s\n"
-"Pumpe %s  %s\n"
-"Nachlauf %lu s  Sommer %s  Frost %s\n"
-"Sensoren %s  Uhr %s  Urlaub %s",
-stamp,manualMode?"HAND":"AUTO",simulationRunning?"AKTIV":"GESPERRT",
-aText,rText,bText,sText,slope,
-burnerDemand?"EIN":"AUS",lock,
-pumpDemand?"EIN":"AUS",pumpText.c_str(),
-overrun,pumpSummerLock?"JA":"NEIN",pumpFrostRequest?"JA":"NEIN",
-fault,clockValid?"OK":"FEHLT",holidayActive?"JA":"NEIN");
-// Stoerungsgrund auf der Uebersicht statt pauschaler Statusmeldung.
-if(touchFeedback && feedbackUntil==0)lv_label_set_text(touchFeedback,burnerBlockReason().c_str());
-lv_label_set_text(overviewInfo,buffer);
-    if(feedbackUntil && (int32_t)(millis()-feedbackUntil)>=0){
-if(touchFeedback)lv_label_set_text(touchFeedback,"Bereit");
-if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Bereit");
-if(holidayFeedback)lv_label_set_text(holidayFeedback,"Bereit");
-feedbackUntil=0;
-    }
+ const float tileValues[]={visibleTemp[0],visibleTemp[1],visibleTemp[2],setpoint,flowTemp,returnTemp};
+ for(int i=0;i<6;i++){
+  String val=isfinite(tileValues[i])?String(tileValues[i],1)+" °C":String("---");
+  lv_label_set_text(temperatureTiles[i],val.c_str());
+ }
+ snprintf(buffer,sizeof(buffer),"%s | Regelung %s | Brenner %s\nPumpe %s | Mischer %s (Vorschau)",
+ manualMode?"Manuell":automatic?"Automatik":"Automatik aus",simulationRunning?"aktiv":"gesperrt",
+ burnerDemand?"EIN":"AUS",pumpDemand?"EIN":"AUS",mixerDirectionName());
+ lv_label_set_text(overviewInfo,buffer);
+ if(regulationButtonLabel)lv_label_set_text(regulationButtonLabel,simulationRunning?"Regelung AUS":"Regelung EIN");
+ if(feedbackUntil && (int32_t)(millis()-feedbackUntil)>=0){
+  if(scheduleFeedback)lv_label_set_text(scheduleFeedback,"Bereit");
+  if(holidayFeedback)lv_label_set_text(holidayFeedback,"Bereit");
+  feedbackUntil=0;
+ }
+ if(touchFeedback&&feedbackUntil==0)lv_label_set_text(touchFeedback,burnerBlockReason().c_str());
+ }
+ if(activeTab==Mixer){
+  snprintf(buffer,sizeof(buffer),"%s | %s | Ausgaenge GESPERRT\nVorlauf %s / Soll %s | Ruecklauf %s\nBand %.1f K | Max %.0f °C | Impuls %.1f s | Pause %lu s\n%s",mixerModeName(),mixerDirectionName(),jsonFloat(flowTemp).c_str(),jsonFloat(mixerTarget()).c_str(),jsonFloat(returnTemp).c_str(),mixer.deadband,mixer.maxTarget,mixer.pulseMs/1000.f,(unsigned long)(mixer.pauseMs/1000),mixerValid()?"Vorschau bereit":"Vorschau: Sensoren/Pumpe/Regelung nicht bereit");
+  lv_label_set_text(pageInfo[Mixer],buffer);
+ }
+ if(activeTab==Pump){
+  snprintf(buffer,sizeof(buffer),"Pumpe %s | %s\nModus: %s | Nachlauf %lu / %u s\nSommergrenze %.1f °C | Frostgrenze %.1f °C\nAusgaenge: %s | Brenneranforderung %s",pumpDemand?"EIN":"AUS",pumpReason(),pumpMode==0?"Automatik":pumpMode==1?"Dauer-EIN":"Dauer-AUS",(unsigned long)pumpOverrunRemaining(),pumpOverrunSeconds,summerCutoffC,frostThresholdC,manualMode?"manuell":"Automatik",burnerDemand?"EIN":"AUS");
+  lv_label_set_text(pageInfo[Pump],buffer);
+ }
+ if(activeTab==Tank){
+  String t=tankLevelKnown?String(tankLiters,0)+" / "+String(TANK_CAPACITY_L,0)+" L":String("Bestand unbekannt");
+  snprintf(buffer,sizeof(buffer),"Tank: %s\nVerbrauch seit Bestandserfassung: %.1f L (Schaetzung)\nLetzte Lieferung: %.0f L | Lieferungen: %lu\nOeldurchsatz %.1f L/h\nBuchungen und Verlauf im Webinterface",t.c_str(),tankEstimatedConsumed,tankLastDeliveryL,(unsigned long)tankDeliveryCount,oilLitersPerHour);
+  lv_label_set_text(pageInfo[Tank],buffer);
+ }
+ if(activeTab==Stats){
+  snprintf(buffer,sizeof(buffer),"Brenneranforderungen: %lu Starts\nBrenner: %.2f h | Pumpe: %.2f h\nRegelungsdauer: %.2f h\nMesspunkte (5 min): %u | Speicher: %s\nArchiv-Schreibfehler: %lu\nJahresdiagramm und CSV im Webinterface",(unsigned long)burnerStarts,burnerSeconds/3600.f,pumpSeconds/3600.f,simulationSeconds/3600.f,(unsigned)historyCount,historyFS?"LittleFS":"RAM",(unsigned long)annualErrors);
+  lv_label_set_text(pageInfo[Stats],buffer);
+ }
+ if(activeTab==Sensors){
+  const char* names[]={"Aussen","Raum-NTC","Kessel","Vorlauf","Ruecklauf"};
+  String t=String("ADS 0x48: ")+(adsReady?"OK":"fehlt")+" | 0x49: "+(circuitAdcReady?"OK":"fehlt")+"\nRohwert / Mittelwert | Mittelungszeit\n";
+  for(int i=0;i<5;i++){
+   t+=(i==lcdSensorSelection?"> ":"  ");t+=names[i];t+=": ";
+   t+=sensor[i].valid?String(rawTemperature[i],1)+"/"+String(sensor[i].temp,1)+" C":String("ungueltig");
+   t+=" | "+String(tempFilterSeconds[i])+" s\n";
   }
+  lv_label_set_text(pageInfo[Sensors],t.c_str());
+ }
+ if(activeTab==Events){
+  String t;
+  for(size_t i=0;i<min(eventCount,(size_t)5);i++){
+   const EventEntry& e=events[(eventHead+EVENT_MAX-1-i)%EVENT_MAX];
+   t+=e.kind+": "+e.detail.substring(0,82)+"\n";
+  }
+  lv_label_set_text(pageInfo[Events],t.length()?t.c_str():"Keine Ereignisse");
+ }
+ if(activeTab==Optimization){
+  snprintf(buffer,sizeof(buffer),"Steilheit %.2f | Niveau %.1f K\nSteilheitstest: %s\nKorrektur %.1f K | Schritte %u\n%s\nAnalyse und Teststart im Webinterface",slope,curveLevel,slopeTestActive?"aktiv":"inaktiv",slopeTestOffset,slopeTestSteps,slopeTestStopReason.c_str());
+  lv_label_set_text(pageInfo[Optimization],buffer);
+ }
+ if(activeTab==System){
+  snprintf(buffer,sizeof(buffer),"WLAN: %s\nIP: %s\nHelligkeit %u %% | Abschaltzeit %u s (0 = nie)\nVersion " HEATCONTROL_VERSION " | Git " HEATCONTROL_GIT_SHA,WiFi.status()==WL_CONNECTED?"verbunden":"nicht verbunden",WiFi.localIP().toString().c_str(),lcdBrightness,lcdTimeoutSec);
+  lv_label_set_text(pageInfo[System],buffer);
+ }
   if(schedInfo){
 Phase &p=phases[selectedDay][selectedPhase];
     snprintf(buffer,sizeof(buffer),"SCHALTUHR: %s  Zeit: %s\nTag %d  Phase %d: %02d:%02d - %02d:%02d  %s\nPhase-Soll %.1f C  Absenk %.1f C",
@@ -1736,6 +1998,8 @@ static void relayTestStop(const char *reason);
 static char relayCommand[32];
 static size_t relayCommandLen=0;
 static bool pcfWrite(uint8_t data){
+// P2/P3 only reserved until motor hardware and independent shutdown have been verified.
+data |= MIXER_OPEN_MASK | MIXER_CLOSE_MASK;
 Wire.beginTransmission(HEATCONTROL_PCF8574_ADDRESS);
 Wire.write(data);
 uint8_t error=Wire.endTransmission();
@@ -1853,7 +2117,7 @@ relayUpdate();
 return true;
 }
 static String relayDiagnosticJson(){
-  return String("{\"version\":\"0.5.9\",\"type\":\"PCF8574\",\"address\":\"")+String(HEATCONTROL_PCF8574_ADDRESS,HEX)+
+  return String("{\"version\":\"" HEATCONTROL_VERSION "\",\"type\":\"PCF8574\",\"address\":\"")+String(HEATCONTROL_PCF8574_ADDRESS,HEX)+
     "\",\"present\":"+(pcfPresent?"true":"false")+
     ",\"initialized\":"+(pcfOutputHealthy?"true":"false")+
     ",\"outputsEnabled\":"+(relayBenchAuto?"true":"false")+
@@ -1894,8 +2158,12 @@ Serial.begin(115200);
  delay(300);
  Serial.println("HeatControl v" HEATCONTROL_VERSION " | Build " HEATCONTROL_BUILD_NUMBER " | Git " HEATCONTROL_GIT_SHA " – SIMULATION / RELAIS-PRUEFSTAND");
 prefs.begin("heatcontrol",false);
+mixer.deadband=constrain(prefs.getFloat("mixBand",1.f),0.5f,5.f);
+mixer.maxTarget=constrain(prefs.getFloat("mixMax",55.f),25.f,70.f);
+mixer.pulseMs=constrain((int)prefs.getUInt("mixPulse",2000),500,5000);
+mixer.pauseMs=constrain((int)prefs.getUInt("mixPause",10000),5000,60000);
 roomSource.begin(prefs);
-for(int i=0;i<3;i++)tempFilterSeconds[i]=(uint16_t)constrain((int)prefs.getUInt((String("flt")+i).c_str(),i==0?300:(i==1?120:20)),0,i==0?1800:(i==1?900:120));
+for(int i=0;i<5;i++)tempFilterSeconds[i]=(uint16_t)constrain((int)prefs.getUInt((String("flt")+i).c_str(),i==0?300:(i==1?120:20)),0,i==0?1800:(i==1?900:120));
  burnerStarts=prefs.getUInt("burnStarts",0);
  burnerSeconds=prefs.getUInt("burnSecs",0);
  pumpSeconds=prefs.getUInt("pumpSecs",0);
@@ -1939,21 +2207,23 @@ configTzTime(tzRule,"pool.ntp.org","time.google.com");
 Serial.print("Test-WLAN HeatControl-Test, Browser: http://");
  Serial.println(WiFi.softAPIP());
 server.on("/api/sensor-filter",HTTP_GET,[]{
- server.send(200,"application/json",String("{\"outside\":")+tempFilterSeconds[0]+",\"room\":"+tempFilterSeconds[1]+",\"boiler\":"+tempFilterSeconds[2]+"}");
+ server.send(200,"application/json",String("{\"outside\":")+tempFilterSeconds[0]+",\"room\":"+tempFilterSeconds[1]+",\"boiler\":"+tempFilterSeconds[2]+",\"flow\":"+tempFilterSeconds[3]+",\"return\":"+tempFilterSeconds[4]+"}");
 });
 server.on("/api/sensor-filter",HTTP_POST,[]{
- const char* keys[]={"outside","room","boiler"};
- const int maximum[]={1800,900,120};
- uint16_t next[3];
- for(int i=0;i<3;i++){
+ const char* keys[]={"outside","room","boiler","flow","return"};
+ const int maximum[]={1800,900,120,120,120};
+ uint16_t next[5];
+ for(int i=0;i<5;i++){
+  if(i>=3&&!server.hasArg(keys[i])){next[i]=tempFilterSeconds[i];continue;}
   if(!server.hasArg(keys[i])){server.send(400,"text/plain","Einstellung fehlt");return;}
   String value=server.arg(keys[i]);
+  if(!value.length()){server.send(400,"text/plain","Wert fehlt");return;}
   for(size_t j=0;j<value.length();j++)if(!isdigit((unsigned char)value[j])){server.send(400,"text/plain","Ungueltige Zahl");return;}
   int v=value.toInt();
   if(v<0||v>maximum[i]){server.send(400,"text/plain","Zeit ausserhalb Bereich");return;}
   next[i]=(uint16_t)v;
  }
- for(int i=0;i<3;i++){tempFilterSeconds[i]=next[i];clearTempFilter(i);prefs.putUInt((String("flt")+i).c_str(),next[i]);}
+ for(int i=0;i<5;i++){tempFilterSeconds[i]=next[i];clearTempFilter(i);prefs.putUInt((String("flt")+i).c_str(),next[i]);}
  server.send(200,"application/json","{\"saved\":true}");
 });
 server.on("/api/display",HTTP_GET,[]{
@@ -2093,6 +2363,28 @@ server.on("/raumquelle",HTTP_GET,[]{
   page.replace("IP_VALUE",roomSource.ip);
   server.send(200,"text/html; charset=utf-8",page);
 });
+server.on("/api/mixer",HTTP_GET,[]{server.send(200,"application/json",mixerJson());});
+server.on("/api/mixer",HTTP_POST,[]{
+ String cmd=server.arg("cmd");const uint32_t now=millis();
+ if(cmd=="off")mixerStop();
+ else if(cmd=="auto")mixer.setMode(MixerPreview::Mode::Auto,now);
+ else if(cmd=="manual")mixer.setMode(MixerPreview::Mode::Manual,now);
+ else if(cmd=="stop")mixer.stop(now);
+ else if(cmd=="open"||cmd=="close"){
+  if(!mixer.manual(cmd=="open"?MixerDirection::Open:MixerDirection::Close,now,mixerValid())){
+   server.send(409,"text/plain","Vorschau nicht bereit: Betriebsart, Sensoren, Pumpe oder Wartezeit");return;
+  }
+ }else if(cmd=="settings"){
+  const char* keys[]={"deadband","maxTarget","pulseMs","pauseMs"};
+  float vals[4];const float lo[]={0.5f,25.f,500.f,5000.f},hi[]={5.f,70.f,5000.f,60000.f};
+  for(int i=0;i<4;i++){String v=server.arg(keys[i]);char* end=nullptr;vals[i]=strtof(v.c_str(),&end);
+   if(!v.length()||*end||!isfinite(vals[i])||vals[i]<lo[i]||vals[i]>hi[i]){
+    server.send(400,"text/plain","Ungueltige Mischervorschau-Einstellung");return;
+   }}
+  mixer.stop(now);mixer.deadband=vals[0];mixer.maxTarget=vals[1];mixer.pulseMs=(uint32_t)vals[2];mixer.pauseMs=(uint32_t)vals[3];saveMixer();
+ }else{server.send(400,"text/plain","Unbekannter Befehl");return;}
+ server.send(200,"application/json",mixerJson());
+});
 server.on("/api/sensors",HTTP_GET,[]{server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",sensorJson());});
 server.on("/api/status",HTTP_GET,[]{server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",json());});
 server.on("/api/optimization",HTTP_GET,[]{server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",optimizationJson());});
@@ -2118,7 +2410,7 @@ server.on("/api/events.csv",HTTP_GET,[]{eventSendCsv();});
        while(f){
          String name=f.name();if(!name.startsWith("/"))name="/"+name;
          f.close();
-         if(name.startsWith("/annual-")&&name.endsWith(".bin")&&!LittleFS.remove(name.c_str())){
+         if((name.startsWith("/annual-")||name.startsWith("/annual2-"))&&name.endsWith(".bin")&&!LittleFS.remove(name.c_str())){
            root.close();server.send(500,"text/plain","Jahresstatistik konnte nicht geloescht werden");return;
          }
          f=root.openNextFile();
@@ -2203,24 +2495,24 @@ server.on("/api/storage/restore-check",HTTP_GET,[]{
     const bool isEvent=strcmp(kind,"events")==0;
     String path=String("/import-")+kind+".csv";
     File f=LittleFS.open(path,"r");
-    uint32_t rows=0,invalid=0,nine=0,ten=0,undated=0;
+    uint32_t rows=0,invalid=0,nine=0,ten=0,eleven=0,undated=0;
     String firstRow="";
     if(f){while(f.available()){
       String line=f.readStringUntil('\n');line.trim();if(line.isEmpty())continue;
       if(firstRow.isEmpty())firstRow=line.substring(0,160);
       int fields=1;for(size_t i=0;i<line.length();i++)if(line[i]==(isEvent?';':','))fields++;
-      if(isEvent ? fields!=4 : (fields!=9 && fields!=10))invalid++;
-      else {rows++;if(fields==9)nine++;if(fields==10)ten++;
+      if(isEvent ? fields!=4 : (fields!=9 && fields!=10 && fields!=11))invalid++;
+      else {rows++;if(fields==9)nine++;if(fields==10)ten++;if(fields==11)eleven++;
         unsigned long ts=strtoul(line.c_str(),nullptr,10);if(ts<1577836800UL)undated++;
       }
       if((rows+invalid)%50==0)yield();
     }f.close();}
     out+=",\""+String(kind)+"\":{\"present\":"+String(LittleFS.exists(path)?"true":"false")+
       ",\"rows\":"+String(rows)+",\"invalid\":"+String(invalid)+
-      ",\"nineColumns\":"+String(nine)+",\"tenColumns\":"+String(ten)+
+      ",\"nineColumns\":"+String(nine)+",\"tenColumns\":"+String(ten)+",\"elevenColumns\":"+String(eleven)+
       ",\"withoutTime\":"+String(undated)+"}";
   }
-  out+=",\"liveMergeEnabled\":false,\"reason\":\"10-column archive schema needs mapping to 9-column live format\"}";
+  out+=",\"liveMergeEnabled\":false,\"reason\":\"Archive schema needs verified mapping before merging\"}";
   server.sendHeader("Cache-Control","no-store");server.send(200,"application/json",out);
 });
 // Read-only combined archive preview. No live file is ever replaced here.
@@ -2375,7 +2667,7 @@ tankPersist();
 server.send(200,"application/json",tankJson());
 });
  server.on("/touch/calibrate",HTTP_GET,[]{
-server.send(200,"text/html; charset=utf-8",R"HTML(<!doctype html><html lang="de"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Touch-Kalibrierung</title><body style="font:18px sans-serif;max-width:650px;margin:30px auto;padding:15px"><h2>HeatControl v0.5.9.2 | Build 0001 – Touch</h2><p>PCF8574-Relaisausgaenge sind am Niedervolt-Pruefstand automatisch freigegeben. Nach Start drei Fadenkreuze auf dem Display antippen. Jeder Punkt erfordert ein neues Antippen.</p><form action="/api/touch/start" method="post"><button style="padding:15px">Kalibrierung starten</button></form><p>Wenn die Bedienung schlechter wird:</p><form action="/api/touch/reset" method="post"><button style="padding:15px">Kalibrierung zuruecksetzen</button></form><p><a href="/">Zurueck zu HeatControl</a></p></body></html>)HTML");
+server.send(200,"text/html; charset=utf-8",R"HTML(<!doctype html><html lang="de"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Touch-Kalibrierung</title><body style="font:18px sans-serif;max-width:650px;margin:30px auto;padding:15px"><h2>HeatControl | Touch</h2><p>PCF8574-Relaisausgaenge sind am Niedervolt-Pruefstand automatisch freigegeben. Nach Start drei Fadenkreuze auf dem Display antippen. Jeder Punkt erfordert ein neues Antippen.</p><form action="/api/touch/start" method="post"><button style="padding:15px">Kalibrierung starten</button></form><p>Wenn die Bedienung schlechter wird:</p><form action="/api/touch/reset" method="post"><button style="padding:15px">Kalibrierung zuruecksetzen</button></form><p><a href="/">Zurueck zu HeatControl</a></p></body></html>)HTML");
 });
 server.on("/api/touch/start",HTTP_POST,[]{touchCalRequested=true;server.sendHeader("Location","/touch/calibrate");server.send(303,"text/plain","Kalibrierung gestartet");});
 server.on("/api/touch/reset",HTTP_POST,[]{touchCalResetRequested=true;server.sendHeader("Location","/touch/calibrate");server.send(303,"text/plain","Kalibrierung zurueckgesetzt");});
@@ -2400,7 +2692,7 @@ if(inputMode==0 || !relayBenchStart()){server.send(409,"text/plain","Nur bei akt
 server.send(200,"application/json",relayDiagnosticJson());
 });
  server.on("/relay/test",HTTP_GET,[]{
-server.send(200,"text/html; charset=utf-8",R"PAGE(<!doctype html><html lang="de"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HeatControl Relaispruefstand</title><style>body{background:#142131;color:#f0f3f8;font:18px system-ui;max-width:720px;margin:35px auto;padding:16px}button{padding:15px;margin:6px;background:#284766;color:white;border:1px solid #7792aa;border-radius:8px}pre{white-space:pre-wrap;background:#24354b;padding:14px;border-radius:8px}</style><h2>HeatControl v0.5.9.2 | Build 0001 – PCF8574 Niedervolt-Pruefstand</h2><p>Nur fuer getrennten Niedervolt-Testaufbau. Keine Verbindung zur Heizung oder Netzspannung! Jeder Test dauert hoechstens zwei Sekunden. P0 und P1 schalten aktiv LOW.</p><button onclick="pulse(0)">P0 – 2 Sekunden</button><button onclick="pulse(1)">P1 – 2 Sekunden</button><button onclick="off()">Sofort AUS</button><p><button onclick="bench()">Pruefstand-Automatik dauerhaft EIN</button></p><p>Nur bei laufender Simulation und aktivierter Automatik. Nach jedem Neustart automatisch freigegeben; ohne Simulation bleiben P0/P1 AUS. Manuelles AUS bis zum naechsten Neustart.</p><pre id="diag">Lade...</pre><a style="color:#a9d5ff" href="/">Zurueck</a><script>async function post(url,body){try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});if(!r.ok)alert(await r.text());}catch(e){alert(e.message)}refresh()}async function pulse(n){await post('/api/relay/test','pin='+n)}async function off(){await post('/api/relay/off','')}async function bench(){await post('/api/relay/bench/start','')}async function refresh(){try{document.getElementById('diag').textContent=JSON.stringify(await(await fetch('/api/relay',{cache:'no-store'})).json(),null,2)}catch(e){document.getElementById('diag').textContent=e.message}}refresh();setInterval(refresh,600)</script></html>)PAGE");
+server.send(200,"text/html; charset=utf-8",R"PAGE(<!doctype html><html lang="de"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HeatControl Relaispruefstand</title><style>body{background:#142131;color:#f0f3f8;font:18px system-ui;max-width:720px;margin:35px auto;padding:16px}button{padding:15px;margin:6px;background:#284766;color:white;border:1px solid #7792aa;border-radius:8px}pre{white-space:pre-wrap;background:#24354b;padding:14px;border-radius:8px}</style><h2>HeatControl | PCF8574 Niedervolt-Pruefstand</h2><p>Nur fuer getrennten Niedervolt-Testaufbau. Keine Verbindung zur Heizung oder Netzspannung! Jeder Test dauert hoechstens zwei Sekunden. P0 und P1 schalten aktiv LOW.</p><button onclick="pulse(0)">P0 – 2 Sekunden</button><button onclick="pulse(1)">P1 – 2 Sekunden</button><button onclick="off()">Sofort AUS</button><p><button onclick="bench()">Pruefstand-Automatik dauerhaft EIN</button></p><p>Nur bei laufender Simulation und aktivierter Automatik. Nach jedem Neustart automatisch freigegeben; ohne Simulation bleiben P0/P1 AUS. Manuelles AUS bis zum naechsten Neustart.</p><pre id="diag">Lade...</pre><a style="color:#a9d5ff" href="/">Zurueck</a><script>async function post(url,body){try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});if(!r.ok)alert(await r.text());}catch(e){alert(e.message)}refresh()}async function pulse(n){await post('/api/relay/test','pin='+n)}async function off(){await post('/api/relay/off','')}async function bench(){await post('/api/relay/bench/start','')}async function refresh(){try{document.getElementById('diag').textContent=JSON.stringify(await(await fetch('/api/relay',{cache:'no-store'})).json(),null,2)}catch(e){document.getElementById('diag').textContent=e.message}}refresh();setInterval(refresh,600)</script></html>)PAGE");
 });
  server.on("/api/inputmode",HTTP_POST,[]{
 int mode=server.arg("mode").toInt();
@@ -2408,7 +2700,9 @@ if(mode!=0 && mode!=1){server.send(400,"text/plain","Unbekannte Betriebsart");
    return;
    }
 inputMode=(uint8_t)mode;
+   mixerStop();
    simulationRunning=false;
+   mixerStop();
    setVirtualBurner(false);
 prefs.putUChar("inputMode",inputMode);
 server.send(200,"application/json",json());
@@ -2426,12 +2720,13 @@ server.send(200,"application/json",json());
 });
  server.on("/api/manual",HTTP_POST,[]{
 String mode=server.arg("mode");
-if(mode=="auto"){manualMode=false;manualBurner=false;manualPump=false;automatic=true;setVirtualBurner(false);pumpDemand=false;}
-else if(mode=="manual"){manualMode=true;automatic=false;manualBurner=false;manualPump=false;setVirtualBurner(false);pumpDemand=false;}
-else if(mode=="set" && manualMode){manualBurner=server.arg("burner")=="1" && (inputMode==0 || sensor[0].valid) && sensor[2].valid && isfinite(boilerTemp) && boilerTemp<75.0f && (inputMode==0 || (isfinite(rawTemperature[2]) && rawTemperature[2]<75.0f));
-if(manualBurner && sensorFaultLatched){sensorFaultLatched=false;eventLog("STOERUNG","Hand-Brenner nach gueltigen Sensorwerten erneut freigegeben");}manualPump=server.arg("pump")=="1";if(manualBurner)manualPump=true;}
-else {server.send(400,"text/plain","Ungueltiger Handbefehl");return;}
-eventLog("BETRIEB",String("Web: ")+(manualMode?"Handbetrieb":"Automatik")+", Brenner "+(manualBurner?"EIN":"AUS")+", Pumpe "+(manualPump?"EIN":"AUS"));
+if(mode=="auto")setOperatingMode(false);
+else if(mode=="manual")setOperatingMode(true);
+else if(mode=="set" && manualMode){
+ if(!setManualRequests(server.arg("burner")=="1",server.arg("pump")=="1")){server.send(409,"text/plain","Brenneranforderung gesperrt: Sensoren / Regelung pruefen");return;}
+}
+else {server.send(400,"text/plain","Ungueltiger manueller Befehl");return;}
+eventLog("BETRIEB",String("Web: ")+(manualMode?"Manuelle Steuerung":"Automatik")+", Brenner "+(manualBurner?"EIN":"AUS")+", Pumpe "+(manualPump?"EIN":"AUS"));
 server.send(200,"application/json",json());
 });
 server.on("/api/config",HTTP_POST,[]{
@@ -2457,28 +2752,9 @@ server.send(200,"application/json",json());
 });
  server.on("/api/sim",HTTP_POST,[]{
  String cmd=server.arg("cmd");
- if(cmd=="pause" || cmd=="stop"){
-   simulationRunning=false;
-   setVirtualBurner(false);
-   pumpDemand=false;
-   manualBurner=false;manualPump=false;
-   relayBenchStop("Regelung gestoppt");
-   relayTestStop("Regelung gestoppt");
-   relayUpdate();
-   eventLog("FREIGABE","Regelung manuell gestoppt");
- }else if(cmd=="start"){
-   if(inputMode!=1){server.send(409,"text/plain","Start nur mit realen Sensoren; Software-Simulation ohne Relaisfreigabe");return;}
-   if(!sensor[0].valid || !isfinite(outsideTemp) || !sensor[2].valid || !isfinite(boilerTemp) || boilerTemp>=75.0f){
-     server.send(409,"text/plain","Start gesperrt: Aussen-/Kesselsensor oder Kesselgrenzwert pruefen");return;
-   }
-   if(!clockValid && (scheduleEnabled || holidayEnabled)){
-     server.send(409,"text/plain","Start gesperrt: Uhrzeit fuer Schaltprogramm fehlt");return;
-   }
-   manualBurner=false;manualPump=false;
-   sensorFaultLatched=false;
-   simulationRunning=true;
-   eventLog("FREIGABE","Regelung manuell freigegeben");
- }else{server.send(400,"text/plain","cmd=start oder pause erwartet");return;}
+ if(cmd!="pause"&&cmd!="stop"&&cmd!="start"){server.send(400,"text/plain","cmd=start oder stop erwartet");return;}
+ String error=changeRegulation(cmd=="start");
+ if(error.length()){server.send(409,"text/plain",error);return;}
  server.send(200,"application/json",json());
 });
  server.on("/api/program",HTTP_GET,[]{server.send(200,"application/json",programJson());});
@@ -2561,6 +2837,7 @@ Serial.println("DISPLAY: setup complete");
 adsInitBus();
  // Wichtig: Display vor I2C-Sensorinitialisierung
 pollSensors();
+ pollCircuitSensors();
  applyPotiTemperatures();
 relayInit();
  // PCF8574 erst NACH Display und ADS1115 am gemeinsamen I2C-Bus suchen
@@ -2591,6 +2868,7 @@ auto diagEnd=[&](const char* name){
 };
 diagBegin();
 relaySerial();
+mixerTick();
 relayUpdate();
 diagEnd("Relais");
 diagBegin();
@@ -2614,6 +2892,7 @@ diagEnd("WLAN-Raum");
 if(millis()-lastSensorPoll>=1500){lastSensorPoll=millis();
  diagBegin();
  pollSensors();
+ pollCircuitSensors();
  diagEnd("ADS1115");
  bool sensorValuesOk=applyPotiTemperatures();
  uint8_t faultMask=(!sensor[0].valid?1:0)|(!isfinite(roomTemp)?2:0)|(!sensor[2].valid?4:0);
